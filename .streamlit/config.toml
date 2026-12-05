@@ -6,6 +6,26 @@
 address = "127.0.0.1"  # listen on this machine only (Streamlit's default is every interface)
 port = 8501
 headless = true        # do not open a browser or ask for an e-mail on first run
+enableXsrfProtection = true  # explicit, same as Streamlit's default
+enableCORS = true            # explicit: other origins cannot call the server
+enableStaticServing = false  # explicit: no files are served from a static/ folder
+maxUploadSize = 1             # MB; the app has no upload widget, so keep the endpoint's limit minimal
+
+[client]
+showErrorDetails = "none"    # visitors see a generic message; tracebacks go to the server log only
+toolbarMode = "viewer"       # no rerun / clear-cache / deploy controls for visitors
 
 [browser]
 gatherUsageStats = false  # no telemetry
+
+# Accessibility: one fixed, checked theme instead of whatever the browser prefers. The accent colour
+# replaces Streamlit's default red (#ff4b4b, 3.3:1 on white) with a blue that has 5.19:1 on white, so
+# links, the slider value and the primary button meet WCAG 1.4.3. tests/test_accessibility.py asserts
+# these ratios. A viewer can still pick Streamlit's dark theme from the page menu; the chart colours
+# are checked against that background as well.
+[theme]
+base = "light"
+primaryColor = "#0072B2"
+backgroundColor = "#ffffff"
+secondaryBackgroundColor = "#f0f2f6"
+textColor = "#31333f"

@@ -18,7 +18,6 @@
  *
  * Action encoding: 0 = wait, else 1 + slot*576 + row*18 + col, tile centre = (col+.5, row+.5).
  */
-import * as readline from "node:readline";
 import { ARENA_HEIGHT, ARENA_WIDTH, type Side } from "../vendor/sim/src/game/arena.ts";
 import {
   checkDeploy,
@@ -353,7 +352,7 @@ function intArray(v: unknown, length: number, lo: number, hi: number, name: stri
 function deck(v: unknown, allowRandom: boolean, name: string): Config["enemyDeck"] {
   if (v === undefined || v === "default") return "default";
   if (v === "random" && allowRandom) return "random";
-  if (!Array.isArray(v) || v.length !== DECK_SIZE || !v.every((c) => typeof c === "string" && c in CARDS)) {
+  if (!Array.isArray(v) || v.length !== DECK_SIZE || !v.every((c) => typeof c === "string" && Object.hasOwn(CARDS, c))) {
     fail(`${name} must be "default"${allowRandom ? ', "random"' : ""} or ${DECK_SIZE} known card ids`);
   }
   return v as CardId[];
@@ -369,7 +368,7 @@ function parseInit(msg: any): Config {
     playerDeck: deck(msg.player_deck, false, "player_deck") as Config["playerDeck"],
     enemyDeck: deck(msg.enemy_deck, true, "enemy_deck"),
     enemy,
-    teacher: !!msg.teacher,
+    teacher: msg.teacher === true,
     shaping,
   };
 }
@@ -459,17 +458,54 @@ function handle(msg: any): Record<string, unknown> {
   }
 }
 
-const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
-rl.on("line", (line) => {
+// Lines are split by hand rather than with node:readline so that their length is bounded: a line
+// longer than MAX_LINE_CHARS is dropped as it arrives (never buffered whole) and answered with one
+// error reply. The largest legitimate command, a step for MAX_ENVS games, is about 50 KB.
+const MAX_LINE_CHARS = 1 << 20;
+let pending = "";
+let skipping = false; // inside an over-long line: discard input up to the next newline
+
+function reply(r: Record<string, unknown>): void {
+  process.stdout.write(JSON.stringify(r) + "\n");
+}
+
+function onLine(line: string): void {
   if (!line.trim()) return;
-  let reply: Record<string, unknown>;
   try {
-    reply = handle(JSON.parse(line));
+    reply(handle(JSON.parse(line)));
   } catch (err) {
     // The reply carries only the message; the full stack goes to stderr, which the Python side
     // reads only to explain a crashed worker.
     process.stderr.write(String((err as Error)?.stack ?? err) + "\n");
-    reply = { ok: false, error: err instanceof Error ? err.message : String(err).slice(0, 200) };
+    reply({ ok: false, error: err instanceof Error ? err.message : String(err).slice(0, 200) });
   }
-  process.stdout.write(JSON.stringify(reply) + "\n");
+}
+
+function onData(chunk: string): void {
+  let start = 0;
+  for (let nl = chunk.indexOf("\n"); nl >= 0; nl = chunk.indexOf("\n", start)) {
+    const part = chunk.slice(start, nl);
+    start = nl + 1;
+    if (skipping) {
+      skipping = false; // the over-long line ends here; its error reply was already sent
+    } else if (pending.length + part.length > MAX_LINE_CHARS) {
+      reply({ ok: false, error: `line longer than ${MAX_LINE_CHARS} characters` });
+    } else {
+      onLine(pending + part);
+    }
+    pending = "";
+  }
+  if (skipping) return;
+  pending += chunk.slice(start);
+  if (pending.length > MAX_LINE_CHARS) {
+    pending = "";
+    skipping = true;
+    reply({ ok: false, error: `line longer than ${MAX_LINE_CHARS} characters` });
+  }
+}
+
+process.stdin.setEncoding("utf8");
+process.stdin.on("data", onData);
+process.stdin.on("end", () => {
+  if (!skipping) onLine(pending); // a last command without a trailing newline
 });

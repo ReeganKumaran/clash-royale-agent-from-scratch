@@ -11,7 +11,7 @@ All files here are copies. The originals are untouched in `templates/`, `config/
 | `../../templates/hand/` | 8 | One reference crop per card, used to recognise the 4 cards in hand |
 | `../../templates/ui/` | 7 | Crops of buttons and labels the "Start match" launcher looks for |
 | `calibration/` | 3 | The tile grid drawn on the real arena, the raw frame it was measured from, and the numbers |
-| `perception_source_frames/` | 9 | Phone frames used to build and test the screen-reading code |
+| `perception_source_frames/` | 8 | Phone frames used to build and test the screen-reading code |
 | `dashboard_and_results/` | 8 | Dashboard screenshots and match result screens |
 | `../charts/` | 5 | Charts drawn from the training logs and checkpoint files |
 
@@ -78,7 +78,6 @@ Phone frames the screen-reading code was built and tested on. These are inputs t
 | `perception_source_frames/h0.jpg` | The game's home screen: "Battle" button, bottom navigation bar, player name "Reegan", "No Clan" | The home screen the launcher's home templates come from. `home_nav.png` matches this frame closely (score 0.97). `nav_battle_tab.png` is a looser match (0.76), so it is not an exact crop of this frame |
 | `perception_source_frames/h1.jpg` | The home screen with the menu open: Battle Log, Leaderboards, TV Royale, Training Camp, Tournaments, Inbox, Settings, Get Help, Supercell ID | Source for `menu_training_camp.png` (exact crop, score 1.00) |
 | `perception_source_frames/h2.jpg` | The dialog "Do you want to start a training match? Note: You don't get rewards from the Training Camp." with No and OK buttons | Source for `training_confirm.png` (exact crop, score 1.00) |
-| `perception_source_frames/ui_result.jpg` | A result screen: the trainer with 0 crowns, "Winner!" and 3 crowns for our side, a "Daily Battle Reward" chest and an OK button | Source for `result_ok.png` (exact crop, score 1.00). This file is byte-for-byte the same as `dashboard_and_results/phone_result_tutorial_win_3-0.jpg` |
 
 ## dashboard_and_results/
 

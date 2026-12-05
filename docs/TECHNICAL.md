@@ -1,10 +1,45 @@
 # CR Agent: technical details
 
 Companion to the [README](../README.md), which has the results, setup and the rubric mapping. This page
-covers the observation and action contract, the model, screen reading and how to run live play.
+covers module boundaries, the observation and action contract, the model, screen reading and how to
+run live play.
 
 > **Use only Training Camp or Friendly Battles, on a secondary account.** Automating the game can break
 > Supercell's terms of service.
+
+## Module responsibilities and dependencies
+
+| Package | Responsibility | May import |
+|---|---|---|
+| `sim/` | Run the third-party simulator in Node workers and expose it as a vectorised environment (`sim/env.py`, `sim/server.ts`) | nothing from the project |
+| `agent/` | Policy network, training, evaluation, checkpoint I/O | `sim/` |
+| `live/` | Phone capture, screen reading, observation building, taps, menus | `agent.common` (checkpoint loader, argparse validators) |
+| `dashboard/` | Read `runs/` files, validate and display them | nothing from the project |
+| `training_evidence/`, `tests/` | Evidence scripts and tests | any of the above |
+
+```mermaid
+flowchart TD
+  agent --> sim
+  live --> agent
+  evidence["training_evidence/ scripts"] --> agent
+  evidence --> sim
+  tests --> agent & sim & live & dashboard
+  dashboard -. "files in runs/" .-> live
+  dashboard -. "files in runs/" .-> agent
+```
+
+Solid arrows are imports. Dotted arrows are data: the dashboard reads the JSON files that training
+and the live loop write, and starts the launcher as a subprocess (`python -m live.launcher`) when
+phone controls are enabled. It never imports `live/` or `agent/`, which is why the hosted copy
+needs neither PyTorch nor OpenCV.
+
+Two exceptions to the one-way rule, both in standalone benchmark scripts: `sim/bench_random.py`
+and `sim/bench_teacher.py` import `agent.common.summarize_results`. `sim/env.py` itself imports
+nothing from the project. `live/` does not import `sim/`, so phone play does not need Node or the
+simulator; the observation layout is therefore declared again in `live/obs_builder.py` and checked
+against the simulator by `tests/test_obs_builder.py`.
+
+Check: `grep -rnE "^\s*(from|import) (agent|sim|live|dashboard)\b" agent sim live dashboard`.
 
 ## Simulator speed and per-epoch noise
 

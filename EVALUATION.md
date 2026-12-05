@@ -49,6 +49,6 @@ Each row of the PS-AI-02 rubric, the claim made for **CR Agent**, the file that 
 | Check | Result | Command |
 |---|---|---|
 | Lint (pyflakes, bugbear, bandit, pyupgrade rules) and formatting | 0 findings | `ruff check . && ruff format --check .` |
-| Tests and coverage | 221 tests, 93% line coverage, 90% floor enforced in CI | `python -m pytest --cov` |
+| Tests and coverage | 291 tests, 94% line coverage, 90% floor enforced in CI | `python -m pytest --cov` |
 | Dependency audit | No known vulnerabilities | `pip-audit -r requirements.txt -r requirements-dev.txt` |
 | Security measures | Listed with files and tests | [`SECURITY.md`](SECURITY.md) |
