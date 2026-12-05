@@ -1,0 +1,60 @@
+{
+ "checkpoint": "init",
+ "meta": {
+  "phase": "random init",
+  "seed": 0
+ },
+ "n_params": 847619,
+ "games_per_opponent": 1000,
+ "seed0": 10000000,
+ "decoding": {
+  "wait_temp": 0.1,
+  "card_temp": 0.3,
+  "tile_temp": 0.3
+ },
+ "results": {
+  "random": {
+   "win_rate": 0.368,
+   "loss_rate": 0.632,
+   "draw_rate": 0.0,
+   "crowns_for": 1.478,
+   "crowns_against": 1.955,
+   "wins": 368,
+   "games": 1000,
+   "wilson95": [
+    0.3387,
+    0.3983
+   ],
+   "seconds": 132.4
+  },
+  "idle": {
+   "win_rate": 1.0,
+   "loss_rate": 0.0,
+   "draw_rate": 0.0,
+   "crowns_for": 2.994,
+   "crowns_against": 0.0,
+   "wins": 1000,
+   "games": 1000,
+   "wilson95": [
+    0.9962,
+    1.0
+   ],
+   "seconds": 71.9
+  },
+  "bot": {
+   "win_rate": 0.004,
+   "loss_rate": 0.996,
+   "draw_rate": 0.0,
+   "crowns_for": 0.089,
+   "crowns_against": 2.375,
+   "cards_per_game": 22.973,
+   "wins": 4,
+   "games": 1000,
+   "wilson95": [
+    0.0016,
+    0.0102
+   ],
+   "seconds": 103.1
+  }
+ }
+}

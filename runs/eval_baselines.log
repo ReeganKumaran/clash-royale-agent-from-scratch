@@ -1,0 +1,5 @@
+checkpoints/ppo/final.pt: 847,619 parameters, 1000 games per opponent, seeds 10000000..
+  vs random  996/1000 = 99.6%  (95% CI 99.0%-99.8%)  draws 0.0%  crowns 2.27-0.13  (108.9s)
+  vs idle    1000/1000 = 100.0%  (95% CI 99.6%-100.0%)  draws 0.0%  crowns 3.00-0.00  (47.7s)
+  vs bot     520/1000 = 52.0%  (95% CI 48.9%-55.1%)  draws 0.7%  crowns 0.61-0.55  (113.8s)
+wrote runs/eval_baselines.json

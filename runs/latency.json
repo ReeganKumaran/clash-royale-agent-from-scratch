@@ -1,0 +1,11 @@
+{
+ "checkpoint": "checkpoints/ppo/final.pt",
+ "device": "cpu",
+ "threads": 1,
+ "decisions": 1000,
+ "ms_mean": 1.177,
+ "ms_p50": 1.181,
+ "ms_p95": 1.224,
+ "machine": "arm64",
+ "torch": "2.15.0"
+}

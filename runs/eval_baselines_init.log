@@ -1,0 +1,5 @@
+init: 847,619 parameters, 1000 games per opponent, seeds 10000000..
+  vs random  368/1000 = 36.8%  (95% CI 33.9%-39.8%)  draws 0.0%  crowns 1.48-1.96  (132.4s)
+  vs idle    1000/1000 = 100.0%  (95% CI 99.6%-100.0%)  draws 0.0%  crowns 2.99-0.00  (71.9s)
+  vs bot     4/1000 = 0.4%  (95% CI 0.2%-1.0%)  draws 0.0%  crowns 0.09-2.38  (103.1s)
+wrote runs/eval_baselines_init.json
