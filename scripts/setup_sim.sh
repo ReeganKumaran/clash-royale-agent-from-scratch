@@ -13,12 +13,21 @@ DEFAULT_REF="23b483e5c21b4473c32e2a4bbeaca3201c32b18a"
 URL="${1:-$DEFAULT_URL}"
 REF="${2:-$DEFAULT_REF}"
 
+# Only an https source and a full 40-character commit hash: a branch or tag name could move, and
+# the results in this repository were all produced at exactly DEFAULT_REF.
+[[ "$URL" =~ ^https://[A-Za-z0-9._/-]+(\.git)?$ ]] || { echo "error: source must be an https git URL: $URL" >&2; exit 1; }
+[[ "$REF" =~ ^[0-9a-f]{40}$ ]] || { echo "error: ref must be a full 40-character commit hash: $REF" >&2; exit 1; }
+
 cd "$(dirname "$0")/.."
 if [ ! -d vendor/sim/.git ]; then
-  git clone --quiet "$URL" vendor/sim
+  git clone --quiet -- "$URL" vendor/sim
 fi
-git -C vendor/sim fetch --quiet origin "$REF" 2>/dev/null || true
+if ! git -C vendor/sim fetch --quiet origin "$REF"; then
+  echo "note: could not fetch $REF directly; checking it out from the cloned history" >&2
+fi
 git -C vendor/sim -c advice.detachedHead=false checkout --quiet "$REF"
+HEAD_SHA="$(git -C vendor/sim rev-parse HEAD)"
+[ "$HEAD_SHA" = "$REF" ] || { echo "error: vendor/sim is at $HEAD_SHA, expected $REF" >&2; exit 1; }
 # --ignore-scripts: never run third-party install hooks.
 (cd vendor/sim && npm ci --ignore-scripts --no-audit --no-fund --silent)
 

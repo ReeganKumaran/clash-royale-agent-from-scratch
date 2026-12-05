@@ -111,16 +111,21 @@ class _Worker:
         # worker runs, so a chatty worker could fill it and block (deadlock). The file is only
         # read if the worker dies, to explain why.
         self.stderr = tempfile.TemporaryFile()  # noqa: SIM115 - closed in close()
-        self.p = subprocess.Popen(
-            [node_bin, str(TSX), str(SERVER)],
-            cwd=ROOT,
-            stdin=subprocess.PIPE,
-            stdout=subprocess.PIPE,
-            stderr=self.stderr,
-            text=True,
-            bufsize=1,
-            env=env,
-        )
+        try:
+            # Fixed command: the node binary found on PATH running this repo's sim/server.ts via tsx.
+            self.p = subprocess.Popen(  # noqa: S603 - no user input reaches this argument list
+                [node_bin, str(TSX), str(SERVER)],
+                cwd=ROOT,
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=self.stderr,
+                text=True,
+                bufsize=1,
+                env=env,
+            )
+        except OSError:
+            self.stderr.close()
+            raise
 
     def send(self, msg: dict[str, Any]) -> None:
         """Write one JSON command to the worker."""
@@ -195,11 +200,22 @@ class CREnv:
         self.teacher_on = teacher
         base, extra = divmod(num_envs, num_workers)
         self.sizes = [base + (1 if i < extra else 0) for i in range(num_workers)]
-        self.workers = [_Worker() for _ in range(num_workers)]
+        self.workers: list[_Worker] = []
         self.enemy_obs: np.ndarray | None = None
         self.enemy_mask: np.ndarray | None = None
         self.teacher: np.ndarray | None = None
         self.played = np.zeros(num_envs, dtype=bool)
+        try:
+            for _ in range(num_workers):
+                self.workers.append(_Worker())
+            self._handshake(player_deck, enemy_deck, teacher, shaping)
+        except BaseException:
+            self.close()  # never leave started Node workers behind when set-up fails part-way
+            raise
+
+    def _handshake(self, player_deck: str, enemy_deck: str, teacher: bool, shaping: float) -> None:
+        """Initialise every worker's games and check the simulator speaks this observation contract."""
+        enemy = self.enemy
         for w, n in zip(self.workers, self.sizes, strict=True):
             w.send(
                 {
@@ -216,7 +232,6 @@ class CREnv:
         self.card_ids = infos[0]["card_ids"]
         self.vocab = infos[0]["vocab"]
         if infos[0]["obs_dim"] != OBS_DIM or infos[0]["n_actions"] != N_ACTIONS:
-            self.close()
             raise RuntimeError(
                 f"simulator contract mismatch: obs_dim={infos[0]['obs_dim']} n_actions={infos[0]['n_actions']}, "
                 f"expected {OBS_DIM} / {N_ACTIONS}"
@@ -274,7 +289,9 @@ class CREnv:
         return obs, mask, rew, done, infos
 
     def close(self) -> None:
-        for w in self.workers:
+        """Shut down every worker process (safe to call more than once)."""
+        workers, self.workers = self.workers, []
+        for w in workers:
             w.close()
 
     def __enter__(self) -> CREnv:

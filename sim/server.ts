@@ -329,17 +329,60 @@ function observe(extra: Record<string, unknown> = {}): Record<string, unknown> {
   return out;
 }
 
+// ---------------------------------------------------------------- input validation
+// Messages come from the Python side, but they are still checked: a malformed command must produce
+// a clear error reply, never undefined behaviour inside the simulator.
+const MAX_ENVS = 4096;
+const MAX_SEED = 2 ** 31;
+const DECK_SIZE = 8;
+
+function fail(message: string): never {
+  throw new RangeError(message);
+}
+
+function intIn(v: unknown, lo: number, hi: number, name: string): number {
+  if (typeof v !== "number" || !Number.isInteger(v) || v < lo || v > hi) fail(`${name} must be an integer in [${lo}, ${hi}]`);
+  return v;
+}
+
+function intArray(v: unknown, length: number, lo: number, hi: number, name: string): number[] {
+  if (!Array.isArray(v) || v.length !== length) fail(`${name} must be an array of ${length} integers`);
+  return v.map((x, i) => intIn(x, lo, hi, `${name}[${i}]`));
+}
+
+function deck(v: unknown, allowRandom: boolean, name: string): Config["enemyDeck"] {
+  if (v === undefined || v === "default") return "default";
+  if (v === "random" && allowRandom) return "random";
+  if (!Array.isArray(v) || v.length !== DECK_SIZE || !v.every((c) => typeof c === "string" && c in CARDS)) {
+    fail(`${name} must be "default"${allowRandom ? ', "random"' : ""} or ${DECK_SIZE} known card ids`);
+  }
+  return v as CardId[];
+}
+
+function parseInit(msg: any): Config {
+  const enemy = msg.enemy ?? "bot";
+  if (enemy !== "bot" && enemy !== "policy") fail(`enemy must be "bot" or "policy"`);
+  const shaping = msg.shaping ?? 0.5;
+  if (typeof shaping !== "number" || !Number.isFinite(shaping) || shaping < 0 || shaping > 10) fail("shaping must be in [0, 10]");
+  return {
+    n: intIn(msg.n ?? 1, 1, MAX_ENVS, "n"),
+    playerDeck: deck(msg.player_deck, false, "player_deck") as Config["playerDeck"],
+    enemyDeck: deck(msg.enemy_deck, true, "enemy_deck"),
+    enemy,
+    teacher: !!msg.teacher,
+    shaping,
+  };
+}
+
+function requireInit(): Config {
+  return cfg ?? fail("send init before reset/step");
+}
+
 function handle(msg: any): Record<string, unknown> {
+  if (typeof msg !== "object" || msg === null) fail("message must be a JSON object");
   switch (msg.cmd) {
     case "init": {
-      cfg = {
-        n: msg.n ?? 1,
-        playerDeck: msg.player_deck ?? "default",
-        enemyDeck: msg.enemy_deck ?? "default",
-        enemy: msg.enemy ?? "bot",
-        teacher: !!msg.teacher,
-        shaping: msg.shaping ?? 0.5,
-      };
+      cfg = parseInit(msg);
       envs = [];
       return {
         ok: true,
@@ -355,16 +398,19 @@ function handle(msg: any): Record<string, unknown> {
       };
     }
     case "reset": {
-      const c = cfg!;
-      const seeds: number[] = msg.seeds ?? Array.from({ length: c.n }, (_, i) => i);
+      const c = requireInit();
+      const seeds: number[] =
+        msg.seeds === undefined ? Array.from({ length: c.n }, (_, i) => i) : intArray(msg.seeds, c.n, 0, MAX_SEED, "seeds");
       envs = seeds.map((s) => newEnv(c, s));
       nextSeeds = seeds.map((s) => s + c.n * 100003);
       return observe();
     }
     case "step": {
-      const c = cfg!;
-      const actions: number[] = msg.actions;
-      const enemyActions: number[] | undefined = msg.enemy_actions;
+      const c = requireInit();
+      if (envs.length === 0) fail("send reset before step");
+      const actions = intArray(msg.actions, envs.length, 0, N_ACTIONS - 1, "actions");
+      const enemyActions =
+        msg.enemy_actions == null ? undefined : intArray(msg.enemy_actions, envs.length, 0, N_ACTIONS - 1, "enemy_actions");
       const rewards: number[] = [];
       const dones: boolean[] = [];
       const infos: (Record<string, unknown> | null)[] = [];
@@ -409,7 +455,7 @@ function handle(msg: any): Record<string, unknown> {
     case "close":
       process.exit(0);
     default:
-      return { ok: false, error: `unknown cmd ${msg.cmd}` };
+      return { ok: false, error: `unknown cmd ${String(msg.cmd).slice(0, 40)}` };
   }
 }
 
@@ -420,7 +466,10 @@ rl.on("line", (line) => {
   try {
     reply = handle(JSON.parse(line));
   } catch (err) {
-    reply = { ok: false, error: String((err as Error)?.stack ?? err) };
+    // The reply carries only the message; the full stack goes to stderr, which the Python side
+    // reads only to explain a crashed worker.
+    process.stderr.write(String((err as Error)?.stack ?? err) + "\n");
+    reply = { ok: false, error: err instanceof Error ? err.message : String(err).slice(0, 200) };
   }
   process.stdout.write(JSON.stringify(reply) + "\n");
 });
