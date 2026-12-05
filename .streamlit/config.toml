@@ -1,5 +1,6 @@
 # Streamlit settings for dashboard/app.py, read automatically by `streamlit run` started from the
-# repository root. The dashboard can start phone matches, so it must not be reachable from the network.
+# repository root. Locally the dashboard listens on this machine only. Phone controls are a separate,
+# opt-in switch (CR_DASHBOARD_CONTROLS=1), so a hosted copy of the dashboard stays read-only.
 
 [server]
 address = "127.0.0.1"  # listen on this machine only (Streamlit's default is every interface)
@@ -8,4 +9,3 @@ headless = true        # do not open a browser or ask for an e-mail on first run
 
 [browser]
 gatherUsageStats = false  # no telemetry
-serverAddress = "127.0.0.1"

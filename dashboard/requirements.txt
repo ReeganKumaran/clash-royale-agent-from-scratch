@@ -1,0 +1,6 @@
+# Dashboard-only dependencies (no PyTorch, OpenCV or ADB). Streamlit Community Cloud reads this file
+# because it sits next to the entrypoint, dashboard/app.py. Versions match ../requirements.txt.
+numpy==2.5.5
+pandas==3.1.2
+streamlit==1.68.0
+altair==6.3.0
