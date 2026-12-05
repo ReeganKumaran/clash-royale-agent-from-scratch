@@ -1,0 +1,61 @@
+{
+ "checkpoint": "checkpoints/ppo/final.pt",
+ "meta": {
+  "phase": "ppo",
+  "epoch": 14
+ },
+ "n_params": 847619,
+ "games_per_opponent": 1000,
+ "split": "test",
+ "seed0": 5000000,
+ "decoding": {
+  "wait_temp": 0.1,
+  "card_temp": 0.3,
+  "tile_temp": 0.3
+ },
+ "results": {
+  "random": {
+   "win_rate": 0.995,
+   "loss_rate": 0.005,
+   "draw_rate": 0.0,
+   "crowns_for": 2.294,
+   "crowns_against": 0.15,
+   "wins": 995,
+   "games": 1000,
+   "wilson95": [
+    0.9883,
+    0.9979
+   ],
+   "seconds": 121.1
+  },
+  "idle": {
+   "win_rate": 1.0,
+   "loss_rate": 0.0,
+   "draw_rate": 0.0,
+   "crowns_for": 3.0,
+   "crowns_against": 0.0,
+   "wins": 1000,
+   "games": 1000,
+   "wilson95": [
+    0.9962,
+    1.0
+   ],
+   "seconds": 56.8
+  },
+  "bot": {
+   "win_rate": 0.523,
+   "loss_rate": 0.472,
+   "draw_rate": 0.005,
+   "crowns_for": 0.623,
+   "crowns_against": 0.572,
+   "cards_per_game": 31.889,
+   "wins": 523,
+   "games": 1000,
+   "wilson95": [
+    0.492,
+    0.5538
+   ],
+   "seconds": 274.5
+  }
+ }
+}
