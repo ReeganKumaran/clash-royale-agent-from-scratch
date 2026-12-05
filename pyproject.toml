@@ -24,24 +24,59 @@ select = [
   "S",   # bandit security rules
   "RUF", # ruff-specific
   "C90", # cyclomatic complexity (max 10, below)
+  "D",   # docstrings on every public module, class and function (Google style)
+  "ANN", # type annotations on every function signature
+  "N",   # PEP 8 naming
+  "PT",  # pytest style
+  "ARG", # unused arguments
+  "PTH", # pathlib instead of os.path
+  "PERF",# avoidable slow patterns
+  "PL",  # pylint: magic values, argument counts, branches, statements
+  "TC",  # typing-only imports
+  "RET", # return statements
+  "PIE", # misc. cleanups
+  "ERA", # commented-out code
+  "FBT", # boolean positional arguments
+  "T20", # stray print()
 ]
 ignore = [
   "RUF001", "RUF002", "RUF003", # typographic characters (×, –, →) are intentional in docs and labels
   "S101",                       # assert is used for internal invariants and in tests
   "S311",                       # random is used for game seeds, not cryptography
+  "D105", "D107",               # magic methods and __init__ are described in the class docstring
 ]
+
+[tool.ruff.lint.pydocstyle]
+convention = "google"
+
+[tool.ruff.lint.pylint]
+max-args = 6
 
 [tool.ruff.lint.mccabe]
 max-complexity = 10
 
 [tool.ruff.lint.per-file-ignores]
-"tests/**" = ["S"]
-# One-off evidence generator: a linear sequence of chart sections, run only on the training machine
-# (it needs the 1.5 GB dataset and the per-epoch checkpoints, which are not shipped).
-"training_evidence/build_evidence.py" = ["C901"]
+# Tests: names say what is checked; literals in assertions are the expected values themselves.
+"tests/**" = ["S", "D", "ANN", "PLR2004", "ARG", "FBT", "PLC0415"]
+# Command-line reports whose printed text is their output (tests/test_pipeline.py reads the benchmarks' stdout).
+"sim/bench_*.py" = ["T201"]
+"training_evidence/*.py" = ["T201"]
+# Interactive phone tools run from a terminal: what they print is their output, not stray debugging.
+"live/{calibrate,capture_templates,preview,latency_probe}.py" = ["T201"]
 
 [tool.ruff.format]
 quote-style = "double"
+
+[tool.mypy]
+python_version = "3.12"
+strict = true
+warn_unreachable = true
+files = ["agent", "sim", "live", "dashboard"]
+
+[[tool.mypy.overrides]]
+# Third-party packages that ship without type information.
+module = ["cv2", "cv2.*", "altair", "altair.*", "pandas", "pandas.*", "streamlit", "streamlit.*", "av", "av.*"]
+ignore_missing_imports = true
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
