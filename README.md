@@ -308,11 +308,11 @@ Each token also gets one of 5 learned token-type vectors. Empty unit slots are e
 key-padding mask. The trunk is 3 pre-norm Transformer encoder layers (4 heads, feed-forward 512,
 GELU) followed by a LayerNorm.
 
-The policy is factorised as $\pi(a) = \pi_g(\text{wait})$ for the wait action and
-$\pi(a) = \pi_g(k)\,\pi_t(\text{tile} \mid k)$ for card slot $k$:
+The policy is factorised as $`\pi(a) = \pi_g(\text{wait})`$ for the wait action and
+$`\pi(a) = \pi_g(k)\,\pi_t(\text{tile} \mid k)`$ for card slot $k$:
 
 - Gate head, 5 logits. The wait logit is `Linear(128→1)` of the CLS output. The logit of slot $k$
-  is a pointer: $\langle W h_{\text{CLS}},\, h_{\text{HAND}_k} \rangle / \sqrt{128}$. Slots with no
+  is a pointer: $`\langle W h_{\text{CLS}},\, h_{\text{HAND}_k} \rangle / \sqrt{128}`$. Slots with no
   legal tile are masked to $-10^9$.
 - Tile head, 576 logits for one chosen slot. 576 learned tile-position queries, each added to an
   MLP of `[CLS; chosen hand token]`, cross-attend (one 4-head attention layer) to all 71 trunk
@@ -336,9 +336,9 @@ subsampled to one in ten.
 | Total | 847,619 |
 
 Decoding uses three temperatures (`gate_logq`). With gate probabilities $p$,
-$z = (\log p_{\text{play}} - \log p_{\text{wait}})/\tau_w$, $q_{\text{wait}} = \sigma(-z)$,
-$q_k = \sigma(z)\,\mathrm{softmax}_k(g_k/\tau_c)$, and the tile is drawn from
-$\mathrm{softmax}(\ell/\tau_t)$. Evaluation and live play use $\tau_w = 0.1$, $\tau_c = \tau_t = 0.3$
+$`z = (\log p_{\text{play}} - \log p_{\text{wait}})/\tau_w`$, $`q_{\text{wait}} = \sigma(-z)`$,
+$`q_k = \sigma(z)\,\mathrm{softmax}_k(g_k/\tau_c)`$, and the tile is drawn from
+$`\mathrm{softmax}(\ell/\tau_t)`$. Evaluation and live play use $`\tau_w = 0.1`$, $`\tau_c = \tau_t = 0.3`$
 (`EVAL_TEMPS`). PPO scores actions under the same tempered distribution it samples from.
 
 ### Observation vector
@@ -400,10 +400,12 @@ Source: `agent/train_bc.py`, log `training_evidence/logs/train_bc.log`.
 | Batch size | 1,024 (1,324 steps per epoch) |
 | Epochs | `--epochs` defaults to 8. The shipped run was stopped after epoch 5 and epoch 4 was kept. |
 
-Loss for a batch with teacher gate target $g_i$ (wait or slot), teacher tile $t_i$, weight $w_i$,
+Loss for a batch with teacher gate target $`g_i`$ (wait or slot), teacher tile $`t_i`$, weight $`w_i`$,
 and $P$ the set of play rows:
 
-$$L_{\text{BC}} = \frac{\sum_i w_i \,\bigl(-\log \pi_g(g_i \mid s_i)\bigr)}{\sum_i w_i} \;+\; \frac{1}{|P|} \sum_{i \in P} -\log \pi_t(t_i \mid s_i, k_i)$$
+```math
+L_{\text{BC}} = \frac{\sum_i w_i \,\bigl(-\log \pi_g(g_i \mid s_i)\bigr)}{\sum_i w_i} \;+\; \frac{1}{|P|} \sum_{i \in P} -\log \pi_t(t_i \mid s_i, k_i)
+```
 
 Logged result: loss 2.802 → 0.602 over epochs 1–5; validation gate accuracy 0.949 → 0.976,
 exact-tile accuracy 0.564 → 0.777, tile within one 0.842 → 0.917.
@@ -424,23 +426,29 @@ from the defaults in at least the epoch counts (8 bot epochs and 6 self-play epo
 | Update | 3 passes over each rollout in minibatches of 1,024; Adam, learning rate 2e-5, `eps` 1e-5, gradient-norm clip 0.5 |
 | Coefficients | value 0.5, entropy 0.002, KL to imitation 0.05 |
 | Value warm-up | the first 4 iterations optimise only the value loss, because imitation never trained the value head |
-| Sampling temperatures | $\tau_w = 0.3$, $\tau_c = \tau_t = 1.0$ |
+| Sampling temperatures | $`\tau_w = 0.3`$, $`\tau_c = \tau_t = 1.0`$ |
 | Self-play | From the first self-play epoch the games and workers are split in half: one half plays the scripted bot, the other a frozen copy of the policy. Before each iteration the opponent's weights are drawn uniformly from the five most recent checkpoints plus the imitation model. |
 | Seeds | from 20,000,000; never overlap the evaluation ranges |
 
-Reward (`sim/server.ts`). With $D_t$ = (tower damage dealt − tower damage taken) / 5,400, where
+Reward (`sim/server.ts`). With $`D_t`$ = (tower damage dealt − tower damage taken) / 5,400, where
 5,400 is the total hit points of one side's three towers:
 
-$$r_t = 0.5\,(D_t - D_{t-1}) + \begin{cases} +1 & \text{win} \\ -1 & \text{loss} \\ 0 & \text{draw or game not over} \end{cases}$$
+```math
+r_t = 0.5\,(D_t - D_{t-1}) + \begin{cases} +1 & \text{win} \\ -1 & \text{loss} \\ 0 & \text{draw or game not over} \end{cases}
+```
 
-Advantages (`compute_gae`), with $d_t = 1$ when the game ended at step $t$:
+Advantages (`compute_gae`), with $`d_t = 1`$ when the game ended at step $t$:
 
-$$\delta_t = r_t + \gamma (1 - d_t) V(s_{t+1}) - V(s_t), \qquad A_t = \delta_t + \gamma \lambda (1 - d_t) A_{t+1}$$
+```math
+\delta_t = r_t + \gamma (1 - d_t) V(s_{t+1}) - V(s_t), \qquad A_t = \delta_t + \gamma \lambda (1 - d_t) A_{t+1}
+```
 
-Loss (`_ppo_update`), with $\rho_t = \pi_\theta(a_t \mid s_t) / \pi_{\text{old}}(a_t \mid s_t)$,
-$\hat{A}$ the advantages normalised per minibatch and $R_t = A_t + V_{\text{old}}(s_t)$:
+Loss (`_ppo_update`), with $`\rho_t = \pi_\theta(a_t \mid s_t) / \pi_{\text{old}}(a_t \mid s_t)`$,
+$\hat{A}$ the advantages normalised per minibatch and $`R_t = A_t + V_{\text{old}}(s_t)`$:
 
-$$L = -\,\mathbb{E}\bigl[\min(\rho_t \hat{A}_t,\ \mathrm{clip}(\rho_t, 1-\epsilon, 1+\epsilon)\,\hat{A}_t)\bigr] + 0.5 \cdot \tfrac{1}{2}\,\mathbb{E}\bigl[(V_\theta(s_t) - R_t)^2\bigr] - 0.002\,\mathbb{E}\bigl[H(\pi_\theta)\bigr] + 0.05\,\mathrm{KL}(\pi_\theta \,\|\, \pi_{\text{BC}})$$
+```math
+L = -\,\mathbb{E}\bigl[\min(\rho_t \hat{A}_t,\ \mathrm{clip}(\rho_t, 1-\epsilon, 1+\epsilon)\,\hat{A}_t)\bigr] + 0.5 \cdot \tfrac{1}{2}\,\mathbb{E}\bigl[(V_\theta(s_t) - R_t)^2\bigr] - 0.002\,\mathbb{E}\bigl[H(\pi_\theta)\bigr] + 0.05\,\mathrm{KL}(\pi_\theta \,\|\, \pi_{\text{BC}})
+```
 
 The KL term (`kl_to_reference`) is exact over the five gate outcomes. For the tile it is a sample
 estimate: the tile-head KL is added only on rows that played a card, for the slot the rollout
@@ -463,7 +471,9 @@ Source: `agent/eval_baselines.py`, `agent/common.py::evaluate`.
 - Interval: Wilson score with $z = 1.96$, for $w$ wins in $n$ games and $\hat{p} = w/n$
   (`agent/common.py::wilson`):
 
-$$\frac{\hat{p} + \frac{z^2}{2n} \pm z \sqrt{\frac{\hat{p}(1-\hat{p})}{n} + \frac{z^2}{4n^2}}}{1 + \frac{z^2}{n}}$$
+```math
+\frac{\hat{p} + \frac{z^2}{2n} \pm z \sqrt{\frac{\hat{p}(1-\hat{p})}{n} + \frac{z^2}{4n^2}}}{1 + \frac{z^2}{n}}
+```
 
 ### Simulator bridge
 
