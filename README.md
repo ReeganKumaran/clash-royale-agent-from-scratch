@@ -8,8 +8,8 @@ decision on one CPU thread of an Apple Silicon Mac and 4.8 ms on an x86-64 Windo
 
 [![CI](https://github.com/ReeganKumaran/clash-royale-agent-from-scratch/actions/workflows/ci.yml/badge.svg)](https://github.com/ReeganKumaran/clash-royale-agent-from-scratch/actions/workflows/ci.yml)
 ![parameters: 847,619, under 10M](https://img.shields.io/badge/parameters-847%2C619_(%3C10M)-blue)
-![tests: 291 passing](https://img.shields.io/badge/tests-291_passing-brightgreen)
-![line coverage: 94%](https://img.shields.io/badge/coverage-94%25-brightgreen)
+![tests: 498 passing](https://img.shields.io/badge/tests-498_passing-brightgreen)
+![line coverage: 99%](https://img.shields.io/badge/coverage-99%25-brightgreen)
 ![license: MIT](https://img.shields.io/badge/license-MIT-lightgrey)
 
 | | |
@@ -19,7 +19,8 @@ decision on one CPU thread of an Apple Silicon Mac and 4.8 ms on an x86-64 Windo
 | Rubric to evidence map | [`EVALUATION.md`](EVALUATION.md) |
 | Training evidence | [`training_evidence/EVIDENCE.md`](training_evidence/EVIDENCE.md) |
 | Technical details | [`docs/TECHNICAL.md`](docs/TECHNICAL.md) |
-| Security and accessibility notes | [`SECURITY.md`](SECURITY.md), [`docs/THREAT_MODEL.md`](docs/THREAT_MODEL.md), [`docs/ACCESSIBILITY.md`](docs/ACCESSIBILITY.md) |
+| Test strategy and full results | [`docs/TESTING.md`](docs/TESTING.md), [`docs/TEST_RESULTS.md`](docs/TEST_RESULTS.md) |
+| Contributor and agent guides | [`CONTRIBUTING.md`](CONTRIBUTING.md), [`AGENTS.md`](AGENTS.md) |
 
 ## Contents
 
@@ -31,17 +32,18 @@ decision on one CPU thread of an Apple Silicon Mac and 4.8 ms on an x86-64 Windo
 6. [Results and measured data](#results-and-measured-data)
 7. [Dashboard and phone screenshots](#dashboard-and-phone-screenshots)
 8. [Setup, run and test](#setup-run-and-test)
-9. [Interface reference](#interface-reference)
-10. [Code quality](#code-quality)
-11. [Testing](#testing)
-12. [Security](#security)
-13. [Efficiency](#efficiency)
-14. [Accessibility](#accessibility)
-15. [How AI assistance was used](#how-ai-assistance-was-used)
-16. [Deployment](#deployment)
-17. [Repository layout](#repository-layout)
-18. [Limitations](#limitations)
-19. [Third-party components, team and licence](#third-party-components-team-and-licence)
+9. [Technical design](#technical-design)
+10. [Interface reference](#interface-reference)
+11. [Code quality](#code-quality)
+12. [Testing](#testing)
+13. [Security](#security)
+14. [Efficiency](#efficiency)
+15. [Accessibility](#accessibility)
+16. [How AI assistance was used](#how-ai-assistance-was-used)
+17. [Deployment](#deployment)
+18. [Repository layout](#repository-layout)
+19. [Limitations](#limitations)
+20. [Third-party components, team and licence](#third-party-components-team-and-licence)
 
 ## Chosen vertical / challenge
 
@@ -68,10 +70,9 @@ network trained in three stages.
    two is PPO with action masking and a KL penalty that keeps the policy near the imitation model.
    Stage three adds self-play against frozen earlier checkpoints.
 
-Why this design: imitation gives a policy that plays sensibly within an hour of training, which a
-24-hour hackathon needs; PPO from random weights alone did not get there in the time available.
-The KL anchor stops PPO from forgetting the imitation behaviour while the value head is still
-poor. A token-per-unit observation lets the same network read a simulator state and a state
+Why this design: about an hour of imitation took the network from 0 wins in 200 to roughly level
+with the scripted bot, which fits a 24-hour hackathon. The KL anchor keeps PPO close to the
+imitation behaviour while the value head, which imitation does not train, is still poor. A token-per-unit observation lets the same network read a simulator state and a state
 reconstructed from phone pixels, so nothing is retrained for live play.
 
 ## How it works
@@ -215,7 +216,7 @@ Six matches against the game's trainer AI (tutorial and Training Camp): 3 wins, 
 | Parameters | 847,619 (limit 10,000,000) | `python -m agent.model` |
 | Checkpoint size | 3,410,730 bytes | `checkpoints/ppo/final.pt` |
 | Inference, Apple Silicon (arm64), 1 CPU thread, 1,000 decisions | mean 1.18 ms, p50 1.18 ms, p95 1.22 ms | [`runs/latency.json`](runs/latency.json) |
-| Inference, x86-64 Windows laptop (AMD Ryzen 9 8940HX), 1 CPU thread, 1,000 decisions | mean 4.84 ms, p50 4.69 ms, p95 5.60 ms | [`runs/latency_x86_64.json`](runs/latency_x86_64.json) |
+| Inference, x86-64 Windows laptop (recorded as "AMD64 Family 25 Model 97 Stepping 2, AuthenticAMD", Python 3.12.10), 1 CPU thread, 1,000 decisions | mean 4.84 ms, p50 4.69 ms, p95 5.60 ms | [`runs/latency_x86_64.json`](runs/latency_x86_64.json) |
 | Simulator throughput | about 120 games/s with 8 workers; a PPO epoch takes about 80 s | `docs/TECHNICAL.md` |
 
 Latency is model inference only (`Policy.act`, batch of 1, a card-playing decision). Screen capture
@@ -282,15 +283,287 @@ Lint, type and coverage commands are under [Code quality](#code-quality) and [Te
 Retrain from scratch: `python -m agent.train_bc`, then `python -m agent.train_ppo`. Live play steps
 are in [`docs/TECHNICAL.md`](docs/TECHNICAL.md#live-play).
 
+## Technical design
+
+Every value in this section was read from the source file named beside it, the training logs in
+`training_evidence/logs/` or the shipped checkpoint.
+
+### Network architecture
+
+Source: `agent/model.py`. The checkpoint `checkpoints/ppo/final.pt` stores the config
+`{"d": 128, "layers": 3, "heads": 4}`; feed-forward width 512 and dropout 0.0 are the constructor
+defaults.
+
+Input is a sequence of 71 tokens of width 128: `[CLS, STATE, HAND×4, NEXT, UNIT×64]`.
+
+| Token | Built from |
+|---|---|
+| `CLS` | one learned vector |
+| `STATE` | `Linear(10→128)` of the 10 scalar globals (elixir, time, overtime, multiplier, 6 tower HP) |
+| `HAND` ×4 | card embedding (37 × 128, index 0 is padding) + slot embedding (4 × 128) + `Linear(1→128)` of "this slot is playable now", taken from the legal mask |
+| `NEXT` | card embedding of the next card |
+| `UNIT` ×64 | type embedding (37 × 128: 34 cards, princess tower, king tower, padding) + side embedding (2 × 128) + `Linear(3→128)` of `(x, y, hp)` |
+
+Each token also gets one of 5 learned token-type vectors. Empty unit slots are excluded with a
+key-padding mask. The trunk is 3 pre-norm Transformer encoder layers (4 heads, feed-forward 512,
+GELU) followed by a LayerNorm.
+
+The policy is factorised as $\pi(a) = \pi_g(\text{wait})$ for the wait action and
+$\pi(a) = \pi_g(k)\,\pi_t(\text{tile} \mid k)$ for card slot $k$:
+
+- Gate head, 5 logits. The wait logit is `Linear(128→1)` of the CLS output. The logit of slot $k$
+  is a pointer: $\langle W h_{\text{CLS}},\, h_{\text{HAND}_k} \rangle / \sqrt{128}$. Slots with no
+  legal tile are masked to $-10^9$.
+- Tile head, 576 logits for one chosen slot. 576 learned tile-position queries, each added to an
+  MLP of `[CLS; chosen hand token]`, cross-attend (one 4-head attention layer) to all 71 trunk
+  outputs, then LayerNorm and an MLP to one logit per tile. The last linear layer is zero-initialised,
+  so an untrained network places uniformly over legal tiles.
+- Value head. A 2-layer MLP on the CLS output with gradients detached, so the value loss cannot
+  disturb the features the policy uses.
+
+The tile head needs 576 queries per row, which is most of the cost of a forward pass. `Policy.act`
+and `Policy.evaluate` therefore run it only for rows that play a card; a waiting row has no tile.
+In the imitation data 601,200 of 1,376,485 samples are plays, and that is after waits were
+subsampled to one in ten.
+
+| Component | Parameters |
+|---|---:|
+| Embeddings and input layers (CLS, type, card, side, slot, token-type, three input `Linear`s) | 13,184 |
+| Transformer trunk (3 × 198,272) and final LayerNorm | 595,072 |
+| Gate head (wait logit 129, card query 16,512) | 16,641 |
+| Tile head (queries 73,728, context MLP 49,408, cross-attention 66,048, LayerNorm 256, output MLP 16,641) | 206,081 |
+| Value head | 16,641 |
+| Total | 847,619 |
+
+Decoding uses three temperatures (`gate_logq`). With gate probabilities $p$,
+$z = (\log p_{\text{play}} - \log p_{\text{wait}})/\tau_w$, $q_{\text{wait}} = \sigma(-z)$,
+$q_k = \sigma(z)\,\mathrm{softmax}_k(g_k/\tau_c)$, and the tile is drawn from
+$\mathrm{softmax}(\ell/\tau_t)$. Evaluation and live play use $\tau_w = 0.1$, $\tau_c = \tau_t = 0.3$
+(`EVAL_TEMPS`). PPO scores actions under the same tempered distribution it samples from.
+
+### Observation vector
+
+399 float32. The simulator writes it in `sim/server.ts::encodeObs`; the phone side writes the same
+layout in `live/obs_builder.py::build_obs`.
+
+| Offset | Field | Encoding |
+|---|---|---|
+| `6i + 0`, i = 0..63 | entity type | 0 padding, 1–34 card id (order of `config/cards.json`), 35 princess tower, 36 king tower |
+| `6i + 1` | side | 0 mine, 1 enemy |
+| `6i + 2` | x | tiles / 18 |
+| `6i + 3` | y | tiles / 32, measured from the enemy back line; the enemy's own view is mirrored (`32 − y`) |
+| `6i + 4` | hit points | current / maximum, floored at 0 |
+| `6i + 5` | valid | 1 for a real entity, 0 for padding |
+| 384 | elixir | amount / 10 |
+| 385 | time | seconds / 300 |
+| 386 | overtime | 0 or 1 |
+| 387 | elixir multiplier | 1, 2 or 3, divided by 3 |
+| 388–390 | my tower HP | left princess, right princess, king; 0 = destroyed |
+| 391–393 | enemy tower HP | same order |
+| 394–397 | hand | card id per slot |
+| 398 | next card | card id |
+
+Towers are sorted first, so they are never cut off when more than 64 entities exist.
+
+### Actions and the legal mask
+
+`0` is wait. Otherwise `a = 1 + slot·576 + row·18 + col`, and the card is placed at the tile centre
+`(col + 0.5, row + 0.5)`. `sim/env.py::encode_action` and `decode_action` are the two directions.
+
+Simulator side (`encodeMask`): wait is always legal. A slot is skipped when its card costs more
+than the current elixir. For an affordable slot, each of the 576 tiles is legal when the
+simulator's own `checkDeploy` returns `ok` or `no-elixir` for that card and tile. The 576-tile
+grid depends only on the side, whether the card is a spell, and which enemy towers stand, so it is
+cached under that key. For the enemy's view the rows are mirrored.
+
+Phone side (`build_mask`, `troop_grid`): the same rule is re-implemented without the simulator.
+Spells may target any tile. Troops may be placed on our half (`y > 16`), never on the river
+(`|y − 16| < 1`), and on the enemy half only in a lane whose princess tower has fallen and outside
+a radius of 3.0 tiles from a standing princess tower and 4.5 from the king tower. Affordability
+uses the elixir read from the screen with a tolerance of 1e-4. `tests/test_obs_builder.py` checks
+the two implementations agree on 11,200 simulator states.
+
+### Imitation training
+
+Source: `agent/train_bc.py`, log `training_evidence/logs/train_bc.log`.
+
+| Item | Value |
+|---|---|
+| Teacher | The simulator's scripted bot. It is hard-wired to the enemy side, so the bridge runs it on a y-flipped deep copy of the battle with the sides swapped and reads back the card and position. |
+| Games | 20,000: 10,000 with the default enemy deck (seeds from 50,000,000), 10,000 with random enemy decks (seeds from 100,000,000) |
+| Samples | 1,376,485 = 601,200 card plays + 775,285 waits |
+| Wait subsampling | Every play is kept. A wait step is kept with probability 0.1 (`--keep-wait`) and given weight 10, so the weighted loss is unbiased. |
+| Storage | observations as float16, masks as packed bits (289 bytes per sample) |
+| Validation split | 5% of samples capped at 20,000, fixed by seed 0 |
+| Optimiser | AdamW, learning rate 3e-4, weight decay 0.01, gradient-norm clip 1.0 |
+| Schedule | `OneCycleLR` over `--epochs` × steps per epoch, 5% warm-up |
+| Batch size | 1,024 (1,324 steps per epoch) |
+| Epochs | `--epochs` defaults to 8. The shipped run was stopped after epoch 5 and epoch 4 was kept. |
+
+Loss for a batch with teacher gate target $g_i$ (wait or slot), teacher tile $t_i$, weight $w_i$,
+and $P$ the set of play rows:
+
+$$L_{\text{BC}} = \frac{\sum_i w_i \,\bigl(-\log \pi_g(g_i \mid s_i)\bigr)}{\sum_i w_i} \;+\; \frac{1}{|P|} \sum_{i \in P} -\log \pi_t(t_i \mid s_i, k_i)$$
+
+Logged result: loss 2.802 → 0.602 over epochs 1–5; validation gate accuracy 0.949 → 0.976,
+exact-tile accuracy 0.564 → 0.777, tile within one 0.842 → 0.917.
+
+### PPO and self-play
+
+Source: `agent/train_ppo.py`, log `training_evidence/logs/train_ppo.log`. The table gives the
+argparse defaults. The command line of the shipped run was not saved. The log shows it differed
+from the defaults in at least the epoch counts (8 bot epochs and 6 self-play epochs, not 15 and
+15), and that every update in epoch 1 was value-only.
+
+| Item | Default |
+|---|---|
+| Environments, workers | 128 games across 8 Node workers |
+| Rollout | horizon 128 steps × 128 games = 16,384 samples per iteration; 8 iterations per epoch |
+| Discount, GAE | $\gamma = 0.995$, $\lambda = 0.95$ |
+| Clip range | $\epsilon = 0.1$ |
+| Update | 3 passes over each rollout in minibatches of 1,024; Adam, learning rate 2e-5, `eps` 1e-5, gradient-norm clip 0.5 |
+| Coefficients | value 0.5, entropy 0.002, KL to imitation 0.05 |
+| Value warm-up | the first 4 iterations optimise only the value loss, because imitation never trained the value head |
+| Sampling temperatures | $\tau_w = 0.3$, $\tau_c = \tau_t = 1.0$ |
+| Self-play | From the first self-play epoch the games and workers are split in half: one half plays the scripted bot, the other a frozen copy of the policy. Before each iteration the opponent's weights are drawn uniformly from the five most recent checkpoints plus the imitation model. |
+| Seeds | from 20,000,000; never overlap the evaluation ranges |
+
+Reward (`sim/server.ts`). With $D_t$ = (tower damage dealt − tower damage taken) / 5,400, where
+5,400 is the total hit points of one side's three towers:
+
+$$r_t = 0.5\,(D_t - D_{t-1}) + \begin{cases} +1 & \text{win} \\ -1 & \text{loss} \\ 0 & \text{draw or game not over} \end{cases}$$
+
+Advantages (`compute_gae`), with $d_t = 1$ when the game ended at step $t$:
+
+$$\delta_t = r_t + \gamma (1 - d_t) V(s_{t+1}) - V(s_t), \qquad A_t = \delta_t + \gamma \lambda (1 - d_t) A_{t+1}$$
+
+Loss (`_ppo_update`), with $\rho_t = \pi_\theta(a_t \mid s_t) / \pi_{\text{old}}(a_t \mid s_t)$,
+$\hat{A}$ the advantages normalised per minibatch and $R_t = A_t + V_{\text{old}}(s_t)$:
+
+$$L = -\,\mathbb{E}\bigl[\min(\rho_t \hat{A}_t,\ \mathrm{clip}(\rho_t, 1-\epsilon, 1+\epsilon)\,\hat{A}_t)\bigr] + 0.5 \cdot \tfrac{1}{2}\,\mathbb{E}\bigl[(V_\theta(s_t) - R_t)^2\bigr] - 0.002\,\mathbb{E}\bigl[H(\pi_\theta)\bigr] + 0.05\,\mathrm{KL}(\pi_\theta \,\|\, \pi_{\text{BC}})$$
+
+The KL term (`kl_to_reference`) is exact over the five gate outcomes. For the tile it is a sample
+estimate: the tile-head KL is added only on rows that played a card, for the slot the rollout
+chose, averaged over the whole batch. Logged per epoch: KL to imitation rose from 0 to a peak of
+0.038 and ended at 0.030; entropy stayed between 0.070 and 0.090; clip fraction stayed under 0.04.
+
+### Evaluation method
+
+Source: `agent/eval_baselines.py`, `agent/common.py::evaluate`.
+
+- One game per environment with seeds `seed0, seed0 + 1, …`. Validation uses `seed0` = 10,000,000,
+  the single final check uses 5,000,000. Imitation data uses 50,000,000 and up and PPO 20,000,000
+  and up, so the ranges are disjoint.
+- Opponents: `random` draws uniformly from its legal actions every step, `idle` always waits, `bot`
+  is the simulator's scripted bot.
+- A game seed fixes the deck shuffles and the bot, and the simulator is deterministic for a given
+  seed and action sequence (`tests/test_sim.py::test_same_seeds_identical`). The agent's own moves
+  are sampled from the tempered distribution with an unseeded generator, so two evaluations of the
+  same checkpoint on the same seeds differ by a few points.
+- Interval: Wilson score with $z = 1.96$, for $w$ wins in $n$ games and $\hat{p} = w/n$
+  (`agent/common.py::wilson`):
+
+$$\frac{\hat{p} + \frac{z^2}{2n} \pm z \sqrt{\frac{\hat{p}(1-\hat{p})}{n} + \frac{z^2}{4n^2}}}{1 + \frac{z^2}{n}}$$
+
+### Simulator bridge
+
+Source: `sim/server.ts` (Node, run with `tsx`) and `sim/env.py`.
+
+Each worker is one Node process. Python writes one JSON object per line to its stdin and reads one
+JSON reply per line from its stdout.
+
+| Command | Fields | Reply |
+|---|---|---|
+| `init` | `n`, `player_deck`, `enemy_deck` (`default`, `random` or a list), `enemy` (`bot` or `policy`), `teacher`, `shaping` | `card_ids`, `vocab`, `obs_dim`, `n_actions`; `CREnv` refuses to start if the last two are not 399 and 2,305 |
+| `reset` | `seeds` (one per game) | `obs`, `mask` |
+| `step` | `actions`, optional `enemy_actions` | `obs`, `mask`, `rewards`, `dones`, `infos`, `played` |
+| `close` | none | the process exits |
+
+`obs` is base64 of a Float32 array N × 399 and `mask` base64 of a Uint8 array N × 2,305. With
+`enemy: "policy"` a reply also carries `enemy_obs` and `enemy_mask` in the enemy's mirrored frame;
+with `teacher: true` it carries the bot's action for our side. A finished game's `infos` entry
+holds `winner`, `crowns`, `steps`, `time`, `seed` and `cards_played`. Every field of every command
+is range-checked (at most 4,096 games per worker, seeds below 2³¹, actions in `[0, 2305)`), and an
+error reply carries a message only.
+
+`CREnv` splits N games as evenly as possible over the workers, sends each its chunk and joins the
+replies. One step advances a game 15 ticks of 1/30 s. A finished game is replaced in the same step
+by a new one with seed `previous + n·100003`. Deck shuffles use a `mulberry32` generator seeded
+from the game seed. Worker stderr goes to a temporary file, not a pipe, so a worker that logs
+heavily cannot block. `close()` asks each worker to exit, waits 2 s and then kills it.
+
+### Perception pipeline
+
+Source: `live/calibrate.py`, `live/perception.py`, `live/obs_builder.py`, `live/decision.py`,
+`live/play.py`, `live/device.py`. All colour thresholds are OpenCV HSV values measured on
+1080 × 2460 frames and are named constants at the top of `live/perception.py`.
+
+1. Capture. scrcpy H.264 frames (longest side 1,024 px by default), with `adb screencap` as the
+   fallback. A scrcpy frame older than 2.0 s raises an error, so the loop stops and does not act on
+   a frozen picture.
+2. Calibration. `config/calibration.json` holds the four arena corners. `cv2.getPerspectiveTransform`
+   gives the homography from tile coordinates (0..18, 0..32) to pixels, and its inverse maps a pixel
+   to a tile. The calibration is rescaled to the capture resolution; taps are sent in device pixels.
+3. Screen check. Three colour tests (river water, elixir bar, tutorial speech bubble) decide
+   whether a battle is on screen. A battle seen after 8 s of menus resets the clock, towers and deck
+   memory.
+4. Elixir. 200 samples along the calibrated bar. A sample is filled when hue is 125–170,
+   saturation ≥ 70 and value ≥ 90. The fill ends at the last point where more than half of a
+   5-sample window is filled. The result is rounded to 0.1.
+5. Hand. Each slot crop is resized to 64 × 80, lightly blurred and compared with every template
+   using normalised cross-correlation (`TM_CCOEFF_NORMED`). The best match is accepted at a score
+   of 0.55 or more; otherwise the slot is unknown. A card the policy never trained on is shown to
+   it as a stand-in (`HAND_ALIAS`: Minions as Baby Dragon), while the mask uses the real card's cost.
+6. Next card. `DeckTracker` infers it from the 8-card deck and the play cycle. A hand with an
+   unknown slot is ignored, so one bad match cannot scramble the queue.
+7. Tower health. Princess towers: the width of the coloured health bar. A tower is marked destroyed
+   when its roof colour stays under 5% (ours) or 2% (enemy) of the sampled area for 1.5 s. The king
+   tower's bar is not read; it stays at full health.
+8. Enemy troops. Crimson level badges are found by an HSV threshold and 8-connected components,
+   kept when 0.36–0.80 tiles high and at least 45% filled, at most 40 per frame. The troop stands
+   1.3 tiles below its badge. A badge gives a position and no type, so each troop is encoded with a
+   stand-in card id: Knight when at least 4 others are within 2.5 tiles, otherwise Skeletons.
+9. Sanitise. `sanitize_state` treats every reading as untrusted: wrong container types become
+   empty, numbers are clamped to their legal range, unknown card ids and sides are dropped, at most
+   256 units are examined and 64 encoded.
+10. Decide. `build_obs` and `build_mask`, then one `Policy.act` call at the evaluation temperatures.
+11. Guards and re-check (`commit_action`). A play is held back within 0.5 s of the previous one
+    (`--min-interval`), while paused, or by the optional `--reserve` rule. Then a fresh frame is
+    captured and the tap is cancelled if the elixir read plus 0.05 is below the card's cost, the
+    battle is no longer on screen, or the slot now matches a different card.
+12. Act. Tap the hand slot, wait 0.08 s (`--tap-gap`), tap the tile centre.
+
+Every iteration appends a row to `runs/live.jsonl` with per-stage times in milliseconds
+(`capture`, `perceive`, `model`, `act`, `total`), and the dashboard charts them. That file is
+written during play and is not tracked, so this repository contains no aggregate live-latency
+figure. The tracked latency numbers are model inference only.
+
+### Design decisions
+
+Each row is recorded in the code or the evidence files.
+
+| Decision | Alternative | Reason |
+|---|---|---|
+| Factorised gate and tile heads | One softmax over 2,305 actions | The tile head runs only for plays, and play-or-wait can be decoded at its own temperature (`agent/model.py`) |
+| Value head on a detached CLS | Shared gradients | The value loss cannot move the policy's features; PPO changed the value head by 8.5% and other parts by under 1% (chart 4) |
+| KL penalty to the imitation policy | Plain PPO | Bounds the distance from the imitation policy; logged KL stayed at or below 0.038 |
+| Value-only warm-up iterations | Update the policy from the first rollout | Imitation leaves the value head at its random initialisation (bit-identical to seed 0), so its first advantages carry no information |
+| Subsample waits, weight them back | Keep every step | Waits are the majority of steps; the weight keeps the loss unbiased |
+| Teacher run on a mirrored copy | Modify the simulator's bot | The vendored simulator stays unmodified (`sim/server.ts`) |
+| Ship the final epoch | Ship the best epoch (PPO epoch 12, 56.0%) | The reported checkpoint was not selected on its evaluation score; both numbers are published (`training_evidence/EVIDENCE.md`) |
+| Template matching and colour rules | A trained detector | An optional YOLO script was never run and was removed; loading third-party detector weights is a deserialisation risk (`docs/TECHNICAL.md`) |
+| Phone-side mask written in Python | Import the simulator | Live play then needs neither Node nor the simulator; a test pins the two together |
+| Elixir-reserve guard off by default | On | The one match played with it on was lost 0–1 with almost no attacks (`config/launcher.json`) |
+
 ## Interface reference
 
 ### Observation and action contract
 
 | Item | Definition |
 |---|---|
-| Observation | 399 float32 = 64 entity tokens × 6 features `[type, side, x/18, y/32, hp fraction, valid]` + 15 globals (elixir, time, overtime, elixir multiplier, 6 tower HP fractions, 4 hand cards, next card). Towers come first. |
+| Observation | 399 float32 = 64 entity tokens × 6 features + 15 globals. Field-by-field layout: [Observation vector](#observation-vector). |
 | Action | Integer in `[0, 2305)`. `0` = wait; otherwise `1 + slot·576 + row·18 + col` with 4 hand slots and an 18 × 32 tile grid. |
-| Legal mask | 2,305 booleans from the simulator's own deploy check plus affordability. |
+| Legal mask | 2,305 booleans from the simulator's own deploy check plus affordability: [Actions and the legal mask](#actions-and-the-legal-mask). |
 | Step | 0.5 s of game time (15 ticks at 1/30 s). |
 
 The constants are declared in `sim/env.py`, `agent/model.py` and `live/obs_builder.py`. The phone
@@ -343,46 +616,55 @@ The shipped run stopped imitation after 5 epochs and used 8 bot epochs and 6 sel
 
 ### Quality gates
 
-Every gate has a threshold and runs in CI on every push.
+Every gate has a threshold and runs automatically. `make check` runs the same set locally.
 
 | Tool | What it enforces | Threshold | Where it runs |
 |---|---|---|---|
-| `ruff check` | 11 rule families (below) | 0 findings | CI `lint` job |
-| `ruff format --check` | One code format, 120 columns, double quotes | 0 files to reformat | CI `lint` job |
+| `ruff check` | 25 rule families (below) | 0 findings | CI `lint` job, pre-commit, `make lint` |
+| `ruff format --check` | One code format, 120 columns, double quotes | 0 files to reformat | CI `lint` job, pre-commit |
+| `mypy --strict` | Static types over `agent/`, `sim/`, `live/`, `dashboard/`; `warn_unreachable` on | 0 errors | CI, pre-commit, `make typecheck` |
 | McCabe (ruff `C90`) | Cyclomatic complexity per function | ≤ 10 | with `ruff check` |
-| `pytest` | Test suite | all pass | CI `test` job |
-| `pytest --cov` | Line coverage of the four packages | fail under 90% | CI `test` job |
+| pylint rules (ruff `PL`) | Arguments per function ≤ 6 (set in `pyproject.toml`); branch and statement counts at ruff's defaults; no magic values | 0 findings | with `ruff check` |
+| `pytest` | Test suite | all pass | CI `test` job, `make test` |
+| `pytest --cov` | Line coverage of the four packages, branch coverage measured | fail under 95% | CI `test` job, `make coverage` |
 | `python -m agent.model` | Parameter budget | under 10,000,000 | CI `test` job, `tests/test_model.py` |
 | `pip-audit`, `npm audit` | Known vulnerabilities in pinned dependencies | none (npm: none at high or above) | CI `audit` job |
-| CodeQL | Static security analysis of Python, TypeScript and the workflows | no alerts | `codeql.yml` |
-| `scripts/check_repo_size.py` | Tracked files within the submission limit | ≤ 10,000,000 bytes | run by hand before a push |
+| `scripts/check_repo_size.py` | Tracked files within the submission limit | ≤ 10,000,000 bytes | pre-commit |
 
 Ruff rule families selected in `pyproject.toml`: pycodestyle (`E`, `W`), pyflakes (`F`), isort
 (`I`), bugbear (`B`), pyupgrade (`UP`), simplify (`SIM`), comprehensions (`C4`), bandit (`S`),
-ruff-specific (`RUF`) and McCabe (`C90`).
+ruff-specific (`RUF`), McCabe (`C90`), pydocstyle with the Google convention (`D`: every public
+module, class and function has a docstring), flake8-annotations (`ANN`: every signature is typed),
+pep8-naming (`N`), pytest-style (`PT`), unused arguments (`ARG`), pathlib (`PTH`), perflint
+(`PERF`), pylint (`PL`), type-checking imports (`TC`), return (`RET`), pie (`PIE`), eradicate
+(`ERA`: no commented-out code), boolean trap (`FBT`) and no stray `print` (`T20`).
 
 Exemptions are few and each has a reason next to it in `pyproject.toml`: typographic characters in
-labels, `assert` for internal invariants, `random` for game seeds, and the bandit rules inside
-`tests/`. One file, the one-off chart generator `training_evidence/build_evidence.py`, is exempt
-from the complexity limit. The code is not yet checked by a static type checker; signatures on the
-main interfaces are annotated, and [`.editorconfig`](.editorconfig) fixes whitespace and line
-endings for every editor.
+labels, `assert` for internal invariants, `random` for game seeds, `__init__` docstrings folded
+into the class docstring, and relaxed docstring, annotation and literal rules inside `tests/`. One
+file, the one-off chart generator `training_evidence/build_evidence.py`, is exempt from the
+complexity limit.
+
+Supporting files: [`.pre-commit-config.yaml`](.pre-commit-config.yaml) (the hooks call the tools
+from the project's own virtualenv, so a commit and CI use the same pinned versions),
+[`Makefile`](Makefile) (`make lint`, `make typecheck`, `make test`, `make coverage`, `make check`),
+[`.editorconfig`](.editorconfig), [`CONTRIBUTING.md`](CONTRIBUTING.md) and [`AGENTS.md`](AGENTS.md).
 
 ### Design principles and where they show in the code
 
 | Principle | Where |
 |---|---|
-| Single responsibility | `live/` is one module per job: `device.py` (adb and capture), `perception.py` (pixels → readings), `obs_builder.py` (readings → observation and mask), `play.py` (the loop), `stream.py` (local video server), `render.py` (drawing), `locks.py` (pid files), `launcher.py` (menus). The dashboard is split into `app.py` (Streamlit layout) and `data.py` (file reading, validation and shaping, with no Streamlit import, so it is unit-tested directly). |
+| Single responsibility | `live/` is one module per job: `device.py` (adb and capture), `perception.py` (pixels → readings), `obs_builder.py` (readings → observation and mask), `decision.py` (inference, tap guards, log row), `play.py` (the loop that sequences the stages), `stream.py` (local video server), `render.py` (drawing), `locks.py` (pid files), `launcher.py` (menus). The dashboard is split into `app.py` (Streamlit layout) and `data.py` (file reading, validation and shaping, with no Streamlit import, so it is unit-tested directly). |
 | Open/closed | `Launcher.step` walks a tuple of screen handlers (`_battle`, `_result_screen`, `_training_confirm`, `_side_menu`, `_menu_retry`, `_home_screen`, `_other_tab`). Supporting a new screen means adding one method and one tuple entry. `open_capture` chooses a capture backend without the play loop knowing which. |
-| Liskov substitution | The code has little inheritance, so this applies in one real place: `ScrcpyCapture`, `ScreencapCapture` and the test `FakeCapture` are interchangeable behind `Capture`, and `open_capture` falls back from one to the other at run time. `CheckpointError` subclasses `ValueError` so callers that catch `ValueError` keep working. |
+| Liskov substitution | The code has little inheritance, so this applies in one real place: `ScrcpyCapture`, `ScreencapCapture` and the test `FakeCapture` (`tests/support.py`) are interchangeable behind `Capture`, and `open_capture` falls back from one to the other at run time. `CheckpointError` subclasses `ValueError` so callers that catch `ValueError` keep working. |
 | Interface segregation | `Capture` (`live/device.py`) is a `typing.Protocol` with `grab()`, `close()` and `name`. Tapping is a separate `Tapper`. The play loop depends on those two narrow interfaces and nothing else of adb. |
 | Dependency inversion | `LiveSession` works against `Capture`, so `tests/test_live_session.py` runs a full capture → perceive → policy → log → publish iteration with fake devices. `Launcher` receives its matcher and capture through the constructor. `dashboard/data.py` functions take the environment mapping, file paths and the clock as parameters. |
 | DRY | One checkpoint loader (`agent/common.py::load_checkpoint`, the only `torch.load` in the code base) used by training, evaluation, benchmark and live play. One set of argparse validators shared by every CLI. One Wilson-interval function used by evaluation and the evidence charts. One observation contract for simulator and phone (see the caveat under [Interface reference](#observation-and-action-contract): the constants are repeated in three modules and pinned together by tests). |
 | KISS / YAGNI | Screen reading is template matching and colour rules; an unused YOLO detector script was removed before submission. The simulator bridge is JSON lines over stdin/stdout, not a network service. Configuration is argparse plus three JSON files. |
 | Fail fast at trust boundaries | Checkpoint configuration is validated before any tensor is allocated; CLI values, run names, adb serials, tap coordinates and `config/launcher.json` are validated on entry; a missing simulator raises `SimulatorNotInstalledError` with the command to fix it. |
 | Pure functions for the maths | `compute_gae`, `clipped_policy_loss`, `kl_to_reference` (`agent/train_ppo.py`), `wilson` (`agent/common.py`), `encode_action` / `decode_action` (`sim/env.py`), `elixir_mult` (`live/obs_builder.py`) take values and return values, and `tests/test_training_math.py` checks them against hand computations. |
-| Named constants | Thresholds and sizes are module-level names with a comment giving the unit or reason (`STALE_FRAME_S`, `MAX_CHECKPOINT_BYTES`, `MAX_VIEWERS`, `EMERGENCY_ELIXIR`). |
-| PEP 8 | Enforced by ruff (`E`, `W`) and `ruff format`, not by convention. |
+| Named constants | Thresholds and sizes are module-level names with a comment giving the unit or reason (`STALE_FRAME_S`, `MAX_CHECKPOINT_BYTES`, `MAX_VIEWERS`, `EMERGENCY_ELIXIR`); ruff `PLR2004` rejects unexplained literals. |
+| PEP 8, PEP 257, PEP 484 | Enforced by ruff (`E`, `W`, `N`, `D`, `ANN`) and `mypy --strict`, not by convention. |
 | Conventional Commits | `feat:`, `fix(sim):`, `test:`, `docs:`, `ci:`, `refactor(live):`; see `git log`. |
 | Reproducible builds | Exact version pins in `requirements*.txt` and `package-lock.json`; the simulator is fetched at a full 40-character commit; every GitHub Action is pinned to a commit SHA. |
 | Twelve-factor, where it applies | Dependencies are declared and pinned; the one deployment setting is an environment variable; the hosted dashboard runs the same `dashboard/app.py` as a laptop, with `dashboard/requirements.txt` pinned to the same versions. |
@@ -394,16 +676,21 @@ of the other three. The diagram and the two exceptions are in
 
 ## Testing
 
-291 tests, 94% line coverage (93% counting branches), run on every push with the real simulator.
+498 tests, 99.2% line coverage and 95.3% branch coverage, run on every push with the real simulator. Strategy:
+[`docs/TESTING.md`](docs/TESTING.md). Full generated results (every test ID with its outcome,
+per-module line and branch coverage): [`docs/TEST_RESULTS.md`](docs/TEST_RESULTS.md), regenerated
+by `python scripts/test_report.py`.
 
 | Layer | What it covers |
 |---|---|
 | Unit | Model shapes, masking and seeding; GAE, PPO-clip, KL and Wilson maths; observation building; dashboard data shaping |
+| Property-based (Hypothesis) | Invariants that must hold for any input, such as action encode/decode round trips and sanitizers never emitting out-of-range values |
 | Parametrised boundary | Rejected and accepted values at each validator: run names, output file names, adb serials, stream URLs, action indices |
 | Integration with the real simulator | Determinism (same seeds give identical games), mask agreement between phone-side code and simulator over 11,200 states, worker shutdown |
 | End to end | Random init → imitation → PPO with self-play → evaluation CLI on a small budget, asserting the trained policy beats random play |
 | Security and hardening | A tampered checkpoint cannot run code; path escapes, shell metacharacters, HTML injection and video-stream misuse are refused |
 | Dashboard and accessibility | Every section renders without error; each chart has a text or table alternative; controls are hidden unless enabled |
+| Checkpoint regression | The shipped checkpoint still loads, has 847,619 parameters and gives the same output twice for a fixed observation |
 
 <details>
 <summary>Test files and what each verifies</summary>
@@ -412,27 +699,37 @@ of the other three. The diagram and the two exceptions are in
 |---|---|
 | `tests/test_model.py` | Parameter budget, seeded random init, masking, split decoding used in training |
 | `tests/test_training_math.py` | GAE against a hand computation, PPO-clip loss, KL anchor, Wilson intervals |
-| `tests/test_sim.py` | Simulator wrapper: shapes, legal masks, determinism, action encoding |
+| `tests/test_training_steps.py` | One imitation step and one PPO step on synthetic batches, without the simulator |
+| `tests/test_checkpoints.py` | Architecture-config validation, malformed checkpoint contents, and the shipped weights (regression) |
+| `tests/test_cli_arguments.py` | argparse validators, impossible training settings, the simulator setup script |
+| `tests/test_sim.py` | Simulator wrapper against the real simulator: shapes, legal masks, determinism, action encoding |
+| `tests/test_sim_bridge.py` | `sim/env.py` without the simulator: install checks, argument validation, worker failure handling, using an in-memory fake of the JSON protocol |
 | `tests/test_obs_builder.py` | Phone-side mask equals the simulator's mask |
 | `tests/test_live_inputs.py` | Malformed screen readings are clamped or dropped before they reach the policy |
 | `tests/test_perception.py` | Calibration geometry and elixir reading on synthetic frames |
 | `tests/test_live_play.py` | Overlay drawing, placement map, dashboard hand-off |
-| `tests/test_live_session.py` | One full iteration of `LiveSession` with fake devices; the re-check before each tap; locks |
-| `tests/test_devices.py` | adb parsing and errors, tap shell, capture fallback, each launcher screen handler |
-| `tests/test_hardening.py` | Argument and config validation, untrusted files, launcher safety rules, the local video server |
-| `tests/test_security.py` | Safe checkpoint loading, input validation, no HTML injection |
-| `tests/test_dashboard.py` | Data shaping, rendering, accessibility basics |
-| `tests/test_security_audit.py` | Repository-wide rules: no unsafe calls in the source (checked on the syntax tree), pinned requirements, SHA-pinned workflow actions, no secrets in tracked files, simulator bridge limits |
-| `tests/test_accessibility.py` | Dashboard accessibility checks (see [`docs/ACCESSIBILITY.md`](docs/ACCESSIBILITY.md)) |
+| `tests/test_live_session.py` | One full iteration of `LiveSession` with fake devices; the re-check before each tap |
+| `tests/test_devices.py` | adb argument validation, output parsing, errors, tap shell, capture fallback |
+| `tests/test_launcher.py` | Launcher config validation, template matching, each screen handler, and the rule that Battle is pressed only while the training banner shows |
+| `tests/test_locks.py` | One launcher and one agent at a time; recovery from a crashed lock holder |
+| `tests/test_stream.py` | Local video server: loopback `Host` check, cross-site embeds, viewer cap, headers |
+| `tests/test_security.py` | A tampered checkpoint cannot run code, input validation, no HTML injection |
+| `tests/test_security_audit.py` | Repository-level checks: banned calls, pinned dependencies and actions, no committed secrets |
+| `tests/test_dashboard_data.py` | `dashboard/data.py`: tolerant file readers, sanitising of live files, the table behind each chart |
+| `tests/test_dashboard.py` | Dashboard rendering without errors, accessibility basics |
+| `tests/test_accessibility.py` | Contrast, non-colour encodings, widget labels, table headers (see [`docs/ACCESSIBILITY.md`](docs/ACCESSIBILITY.md)) |
+| `tests/test_properties.py` | Hypothesis properties: action encode/decode round trips over all 2,305 indices, observations stay fixed-length and finite for any perception input, the mask never offers a card that costs more elixir than available, Wilson intervals are ordered and inside [0, 1], config validation only ever raises its declared error, the policy only chooses legal actions, sanitisers are idempotent |
 | `tests/test_pipeline.py` | End-to-end training and evaluation against the real simulator |
 | `tests/test_bench.py` | The latency benchmark writes the fields quoted above |
+| `tests/support.py` | Not a test file: the fake capture, perceiver, streamer, adb shell and matcher shared by the tests above |
 
 </details>
 
 ```bash
-.venv/bin/python -m pytest                                   # the suite
-.venv/bin/python -m pytest --cov --cov-branch                # with line and branch coverage
-.venv/bin/python -m pytest -m "not sim"                      # skip tests that need the simulator
+make test                                   # the suite
+make coverage                               # with line and branch coverage; fails under 95%
+.venv/bin/python -m pytest -m "not sim"     # skip tests that need the simulator
+.venv/bin/python scripts/test_report.py     # regenerate docs/TEST_RESULTS.md
 ```
 
 Tests that drive the simulator are marked `sim` and are skipped with a reason when `vendor/sim` is
@@ -453,14 +750,29 @@ Policy and measures: [`SECURITY.md`](SECURITY.md). Threat model:
   the dashboard (`sanitize_live_state`, size-limited reads), CLI arguments, adb serials and tap
   coordinates, and commands to the simulator bridge.
 - adb is called with an argument list and an absolute path, never through a local shell.
+- The simulator bridge (`sim/server.ts`) accepts only known card ids (own-property check, so
+  inherited names such as `constructor` are refused), discards any input line over 1 MiB with one
+  error reply, and imports nothing but the simulator's game modules.
+- Dashboard files are read through a bounded read (`limit + 1` bytes), so a file that grows after
+  the size check is still refused. Streamlit runs with XSRF protection on, static serving off,
+  a 1 MB upload limit and error details hidden from visitors.
 - The public dashboard is read-only. Phone controls need `CR_DASHBOARD_CONTROLS=1` and are
   re-checked server-side.
 - The local video stream binds to loopback, checks the `Host` header, refuses cross-site embeds
   and caps viewers at 4.
 - Supply chain: exact version pins, `pip-audit` and `npm audit` in CI, SHA-pinned GitHub Actions,
   the simulator fetched over https at a fixed commit and installed with `npm ci --ignore-scripts`.
-- Ruff's bandit rules are on with no blanket exemption in project code; each remaining subprocess
-  call has a one-line justification.
+  CodeQL analyses Python, TypeScript and the workflows on every push; checkouts do not persist the
+  token, and every workflow has a read-only default permission.
+- `tests/test_security_audit.py` (40 cases) checks these rules on the repository itself: no
+  `eval`, `exec`, pickle, `shell=True` or unpinned requirement anywhere in the source (walked as a
+  syntax tree), one `torch.load` and it passes `weights_only=True`, every action pinned to a
+  40-character SHA, no secret patterns in tracked files.
+- Not done, stated in `SECURITY.md`: requirements are pinned by version, not by hash, and there is
+  no secret-scanning job in CI.
+- Ruff's bandit rules are on for all project code. Two are disabled with a stated reason (`assert`
+  for invariants, `random` for game seeds), and each remaining subprocess call has a one-line
+  justification.
 
 ## Efficiency
 
@@ -478,31 +790,43 @@ Policy and measures: [`SECURITY.md`](SECURITY.md). Threat model:
 
 Details and the WCAG 2.2 mapping: [`docs/ACCESSIBILITY.md`](docs/ACCESSIBILITY.md).
 
-- The dashboard has one page heading and ordered sections.
-- Every chart has a text or table alternative, including a top-5 table for the live placement map.
-- A "Pause live updates" switch stops auto-refresh and moving video (WCAG 2.2.2).
-- Training phases are told apart by marker shape and towers by solid or dashed outline, not by
-  colour alone. Heatmap axes are labelled and table headers are plain words.
+- One page heading with ordered sections (h1, h2, h3, no skipped level). Every chart carries a
+  one-sentence description that becomes its `aria-label`, plus a text or table alternative
+  beside it.
+- The final evaluation, win rate by epoch, placements and live decisions are offered as CSV
+  downloads.
+- Colour is never the only cue: training phases differ by marker shape, towers by solid or dashed
+  outline and a written label, and used heatmap tiles have a dark outline.
+- Chart colours are the Okabe–Ito blue, vermillion and bluish green, with at least 3:1 contrast
+  on both Streamlit backgrounds (WCAG 1.4.11): 5.19, 3.87 and 3.42 on white; 3.64, 4.89 and 5.52
+  on dark. The pinned light theme uses an accent with 5.19:1 on white (Streamlit's default red is
+  3.30:1). `tests/test_accessibility.py` computes and asserts these ratios.
+- A "Pause live updates" switch stops auto-refresh and the moving video (WCAG 2.2.2), and the
+  video is hidden when the system asks for reduced motion.
+- An "About this page and how to read it" section explains the layout, the abbreviations (PPO, KL
+  divergence, behavioural cloning) and keyboard use. Widgets have visible labels and help text;
+  missing data shows a plain message with the command to run.
 - Images in the dashboard and in this README carry descriptive alt text.
-- The three training-phase colours have at least 3:1 contrast on both the light and dark Streamlit
-  backgrounds (3.78 to 5.00), asserted in `tests/test_accessibility.py`. Every widget has a visible
-  label, and missing data shows a plain message with the command to run.
-- Known gaps are listed in `docs/ACCESSIBILITY.md`: the charts have no screen-reader description
-  beyond their adjacent table, and legends show colour only.
+- Known limits are listed in the same document: Streamlit draws its tables on a canvas, the river
+  band on the heatmap has 1.98:1 contrast, tower legend swatches show colour only, and no
+  screen-reader session was run (the page was checked in Chrome for `aria-label`s and heading
+  order).
 - Repository: one-command setup, error messages that name the fix, a table of contents and
   collapsible reference tables in this README.
 
 ## How AI assistance was used
 
 The team used Claude (Anthropic's Claude Code) as a pair-programming and review tool during
-development. It was used for three things: a security audit of the simulator bridge, the workflows and the dashboard settings;
-widening the test suite; and reviewing the documentation. The team designed the approach, wrote and ran the training, played the phone
+development. It was used for three things: refactoring driven by static analysis, to bring the code
+up to the stricter lint and typing rules above; widening the test suite; and reviewing the
+documentation. The team designed the approach, wrote and ran the training, played the phone
 matches, and reviewed every change before it was committed.
 
 This is development tooling only. The agent that plays the game uses no external AI API: a
 decision is one forward pass of the 847,619-parameter network in `checkpoints/ppo/final.pt` on the
 local CPU, and nothing in `agent/`, `sim/` or `live/` makes a network request. The check is
-`git grep -nE "requests|openai|anthropic|urlopen" -- agent sim live`, which prints nothing.
+`git grep -nE "^\s*(import|from) (requests|openai|anthropic|httpx|urllib\.request)|urlopen|from_pretrained|hub\.load" -- agent sim live`,
+which prints nothing.
 
 ## Deployment
 
@@ -516,7 +840,7 @@ because `CR_DASHBOARD_CONTROLS` is not set.
 ```
 agent/              policy network, imitation and PPO training, evaluation, latency benchmark
 sim/                Python wrapper (env.py) and Node bridge (server.ts) for the third-party simulator
-live/               device, calibrate, perception, obs_builder, play, stream, render, locks, launcher
+live/               device, calibrate, perception, obs_builder, decision, play, stream, render, locks, launcher
 dashboard/          Streamlit UI (app.py) and its data layer (data.py)
 checkpoints/        the two shipped checkpoints: bc/final.pt and ppo/final.pt
 runs/               evaluation results, per-epoch training metrics, latency
@@ -525,7 +849,7 @@ tests/              pytest suite
 scripts/            setup.sh (everything), setup_sim.sh (simulator only), repository checks
 config/             card metadata, phone calibration, launcher settings
 templates/          hand-card and menu crops used by template matching
-docs/               TECHNICAL, THREAT_MODEL, ACCESSIBILITY
+docs/               TECHNICAL, TESTING, TEST_RESULTS, THREAT_MODEL, ACCESSIBILITY
 ```
 
 Tech stack: Python 3.14, PyTorch 2.15 (CPU or Apple MPS), NumPy, Streamlit and Altair, OpenCV,

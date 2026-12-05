@@ -11,7 +11,7 @@ All files here are copies. The originals are untouched in `templates/`, `config/
 | `../../templates/hand/` | 8 | One reference crop per card, used to recognise the 4 cards in hand |
 | `../../templates/ui/` | 7 | Crops of buttons and labels the "Start match" launcher looks for |
 | `calibration/` | 3 | The tile grid drawn on the real arena, the raw frame it was measured from, and the numbers |
-| `perception_source_frames/` | 8 | Phone frames used to build and test the screen-reading code |
+| `perception_source_frames/` | 5 | Phone frames used to build and test the screen-reading code |
 | `dashboard_and_results/` | 8 | Dashboard screenshots and match result screens |
 | `../charts/` | 5 | Charts drawn from the training logs and checkpoint files |
 
@@ -75,9 +75,6 @@ Phone frames the screen-reading code was built and tested on. These are inputs t
 | `perception_source_frames/n7.jpg` | A battle frame with no troops on the field, all six towers standing. Hand: Giant, Archers, Fireball, Knight | The "no detections" check: the detector should find nothing here |
 | `perception_source_frames/badges_dbg.jpg` | Three frames side by side (`k0.jpg`, the calibration frame, `n7.jpg`) with the badge detector's output drawn on them. Left: yellow boxes on the five level-3 badges plus one on a red shape on top of a troop, and one cyan box at the river. Middle: yellow boxes on five of the seven level-1 badges we can see, two badges have no box. Right: no boxes | Debug picture of the badge detector. It shows what the detector finds and also what it misses |
 | `perception_source_frames/overlay_test.jpg` | Left: the `k0.jpg` frame with the agent's overlay: green status text (elixir, towers, "enemy troops seen 6"), yellow circles on detections, red dots for troop positions, and a name and match score over each hand card. Right: a small map with red and blue tower outlines, the river row and red dots for the enemy troops | Test of the overlay and the placement map with enemy-troop detections |
-| `perception_source_frames/h0.jpg` | The game's home screen: "Battle" button, bottom navigation bar, player name "Reegan", "No Clan" | The home screen the launcher's home templates come from. `home_nav.png` matches this frame closely (score 0.97). `nav_battle_tab.png` is a looser match (0.76), so it is not an exact crop of this frame |
-| `perception_source_frames/h1.jpg` | The home screen with the menu open: Battle Log, Leaderboards, TV Royale, Training Camp, Tournaments, Inbox, Settings, Get Help, Supercell ID | Source for `menu_training_camp.png` (exact crop, score 1.00) |
-| `perception_source_frames/h2.jpg` | The dialog "Do you want to start a training match? Note: You don't get rewards from the Training Camp." with No and OK buttons | Source for `training_confirm.png` (exact crop, score 1.00) |
 
 ## dashboard_and_results/
 

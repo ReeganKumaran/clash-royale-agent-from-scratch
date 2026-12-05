@@ -13,7 +13,7 @@ run live play.
 |---|---|---|
 | `sim/` | Run the third-party simulator in Node workers and expose it as a vectorised environment (`sim/env.py`, `sim/server.ts`) | nothing from the project |
 | `agent/` | Policy network, training, evaluation, checkpoint I/O | `sim/` |
-| `live/` | Phone capture, screen reading, observation building, taps, menus | `agent.common` (checkpoint loader, argparse validators) |
+| `live/` | Phone capture (`device`), screen reading (`perception`), observation building (`obs_builder`), inference, tap guards and log row (`decision`), the loop (`play`), video server, drawing, locks, menus | `agent.common` (checkpoint loader, argparse validators) |
 | `dashboard/` | Read `runs/` files, validate and display them | nothing from the project |
 | `training_evidence/`, `tests/` | Evidence scripts and tests | any of the above |
 
