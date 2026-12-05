@@ -32,8 +32,7 @@ def sandbox(tmp_path, monkeypatch):
     monkeypatch.setattr(common, "METRICS", tmp_path / "runs" / "metrics.jsonl")
     monkeypatch.setattr(eval_baselines, "RUNS", tmp_path / "runs")
     monkeypatch.setattr(train_bc, "DATA", tmp_path / "data")
-    monkeypatch.setattr(train_bc, "CKPT", tmp_path / "checkpoints")
-    monkeypatch.setattr(train_ppo, "CKPT", tmp_path / "checkpoints")
+    monkeypatch.setattr(common, "CKPT", tmp_path / "checkpoints")  # run_dir() resolves every run folder here
     return tmp_path
 
 

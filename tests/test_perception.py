@@ -6,9 +6,7 @@ import numpy as np
 from live.calibrate import Calibration
 from live.perception import (
     HandMatcher,
-    class_to_card,
     draw_perception,
-    norm_name,
     read_elixir,
     screen_state,
     tower_bar_hp,
@@ -60,13 +58,6 @@ def test_hand_matcher_with_synthetic_templates(tmp_path, monkeypatch):
     card, score = hm.match(crop)
     assert card == "knight" and score > 0.5
     assert hm.match(np.zeros((0, 0, 3), np.uint8)) == (None, 0.0)
-
-
-def test_norm_name_and_class_to_card():
-    assert norm_name("Mini Pekka") == "mini-pekka"
-    card, side = class_to_card("ally-knight")
-    assert card == "knight" and side == "my"
-    assert class_to_card("unknown-xyz-widget") == (None, None)
 
 
 def test_tower_bar_hp_screen_state_and_draw_perception():

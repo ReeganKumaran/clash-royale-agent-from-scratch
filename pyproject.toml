@@ -23,16 +23,22 @@ select = [
   "C4",  # comprehensions
   "S",   # bandit security rules
   "RUF", # ruff-specific
+  "C90", # cyclomatic complexity (max 10, below)
 ]
 ignore = [
   "RUF001", "RUF002", "RUF003", # typographic characters (×, –, →) are intentional in docs and labels
   "S101",                       # assert is used for internal invariants and in tests
   "S311",                       # random is used for game seeds, not cryptography
-  "S603", "S607",               # subprocess calls run fixed, repo-controlled commands (adb, node, scrcpy)
 ]
+
+[tool.ruff.lint.mccabe]
+max-complexity = 10
 
 [tool.ruff.lint.per-file-ignores]
 "tests/**" = ["S"]
+# One-off evidence generator: a linear sequence of chart sections, run only on the training machine
+# (it needs the 1.5 GB dataset and the per-epoch checkpoints, which are not shipped).
+"training_evidence/build_evidence.py" = ["C901"]
 
 [tool.ruff.format]
 quote-style = "double"
@@ -50,9 +56,6 @@ filterwarnings = [
 [tool.coverage.run]
 source = ["agent", "sim", "live", "dashboard"]
 omit = [
-  "live/train_yolo.py",        # optional experiment, needs ultralytics; no shipped result depends on it
-  "live/device.py",            # talks to a physical Android phone over adb/scrcpy
-  "live/launcher.py",          # drives the game UI on a phone
   "live/calibrate.py",         # interactive, phone-only
   "live/capture_templates.py", # interactive, phone-only
   "live/preview.py",           # interactive, phone-only

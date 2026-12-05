@@ -189,3 +189,35 @@ def test_live_view_renders_from_play_loop_output(tmp_path, monkeypatch, stream, 
     assert "evil.example.com" not in text  # untrusted stream hosts never reach the page
     labels = {m.label: m.value for m in at.metric}
     assert labels["Median latency"] == "42 ms"
+
+
+@pytest.mark.parametrize(
+    ("env", "expected"),
+    [
+        ({}, False),
+        ({"CR_DASHBOARD_CONTROLS": ""}, False),
+        ({"CR_DASHBOARD_CONTROLS": "0"}, False),
+        ({"CR_DASHBOARD_CONTROLS": "no"}, False),
+        ({"CR_DASHBOARD_CONTROLS": "1"}, True),
+        ({"CR_DASHBOARD_CONTROLS": " TRUE "}, True),
+        ({"CR_DASHBOARD_CONTROLS": "on"}, True),
+    ],
+)
+def test_phone_controls_are_opt_in(env, expected):
+    assert data.controls_enabled(env) is expected
+
+
+def test_public_dashboard_is_read_only(monkeypatch):
+    # A deployed dashboard must not be able to start processes on its host.
+    monkeypatch.delenv(data.CONTROLS_ENV, raising=False)
+    at = AppTest.from_file(APP, default_timeout=60).run()
+    assert not at.exception
+    assert not [b for b in at.button if b.label in ("Start match", "Stop agent")]
+    assert any("Read-only view" in c.value for c in at.caption)
+
+
+def test_phone_controls_render_when_enabled(monkeypatch):
+    monkeypatch.setenv(data.CONTROLS_ENV, "1")
+    at = AppTest.from_file(APP, default_timeout=60).run()
+    assert not at.exception
+    assert {b.label for b in at.button} >= {"Start match", "Stop agent"}

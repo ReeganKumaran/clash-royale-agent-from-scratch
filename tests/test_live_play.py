@@ -86,9 +86,9 @@ def test_commit_action_guards():
     )
     p = {"elixir": 5.0, "hand": ["knight", "archers", "giant", "arrows"], "units": []}
     action = 1 + 0 * play.TILES + 20 * play.COLS + 4
-    tapped, skip, card, _, _ = play._commit_action(action, p, args, False, 0.0, None, CAL, CAL, None)
+    tapped, skip, card, _, _ = play._commit_action(action, p, args, False, 0.0, None, CAL, None)
     assert not tapped and card == "knight" and "reserve" in skip
-    tapped2, skip2, _, _, _ = play._commit_action(0, p, args, False, 0.0, None, CAL, CAL, None)
+    tapped2, skip2, _, _, _ = play._commit_action(0, p, args, False, 0.0, None, CAL, None)
     assert not tapped2 and skip2 is None
 
 
