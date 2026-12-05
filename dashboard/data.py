@@ -11,13 +11,15 @@ import math
 import os
 import re
 import time
-from collections.abc import Mapping
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any, Final
 from urllib.parse import urlparse
 
 import numpy as np
 import pandas as pd
+
+if TYPE_CHECKING:
+    from collections.abc import Callable, Mapping
 
 ROOT = Path(__file__).resolve().parent.parent
 RUNS = ROOT / "runs"
@@ -56,7 +58,7 @@ COLUMN_LABELS = {
     "val_loss": "Validation loss",
     "val_gate_acc": "Play/wait accuracy (validation)",
     "val_tile_acc": "Exact-tile accuracy (validation)",
-    "kl_bc": "KL to imitation policy",
+    "kl_bc": "KL divergence from the imitation policy",
     "ent": "Policy entropy",
     "win_rate": "Win rate",
     "draw_rate": "Draw rate",
@@ -76,11 +78,27 @@ COLUMN_LABELS = {
     "prob": "Probability",
 }
 
-PHASE_LABEL = {"bc": "Imitation (BC)", "ppo-bot": "PPO vs bot", "ppo-selfplay": "PPO self-play"}
-# Categorical colours checked for >= 3:1 contrast on white and on Streamlit's dark background;
-# phases are also told apart by marker shape, so colour is never the only cue.
-PHASE_COLORS = {"bc": "#1f6fd1", "ppo-bot": "#c75000", "ppo-selfplay": "#007f5f"}
+PHASE_LABEL = {"bc": "Imitation (behavioural cloning)", "ppo-bot": "PPO vs bot", "ppo-selfplay": "PPO self-play"}
+# Chart colours. The categorical ones are the blue, vermillion and bluish green of the Okabe-Ito
+# palette, which stays distinguishable under the common colour-vision deficiencies. Each has at least
+# 3:1 contrast on both Streamlit backgrounds (asserted in tests/test_accessibility.py), and phases
+# are also told apart by marker shape, towers by line style, so colour is never the only cue.
+LIGHT_BACKGROUND = "#ffffff"  # the theme configured in .streamlit/config.toml
+DARK_BACKGROUND = "#0e1117"  # Streamlit's dark theme, which a viewer can still select
+PHASE_COLORS = {"bc": "#0072B2", "ppo-bot": "#D55E00", "ppo-selfplay": "#009E73"}
 PHASE_SHAPES = {"bc": "circle", "ppo-bot": "square", "ppo-selfplay": "triangle-up"}
+TOWER_COLORS = {"mine": "#0072B2", "enemy": "#D55E00"}
+TOWER_DASHES = {"mine": [1, 0], "enemy": [4, 3]}  # solid = mine, dashed = enemy
+TOWER_LABEL_COLOR = "#1a1a1a"  # the words "mine" / "enemy" written inside the king towers
+SERIES_COLOR = "#0072B2"  # single-series line charts
+REFERENCE_LINE_COLOR = "#666666"  # dashed teacher line on the win-rate chart
+RIVER_COLOR = "#7fb2e5"  # landmark band on the arena maps (described in text next to them)
+HEATMAP_SCHEME: Final = "blues"  # single hue, light to dark: reads the same with any colour vision
+EMPTY_TILE_COLOR = "#eef3ea"  # tiles with a value of zero
+USED_TILE_OUTLINE = "#08306b"  # outline of tiles with a value above zero, so they never rely on fill alone
+_SRGB_LINEAR_THRESHOLD = 0.04045
+_LUMINANCE_WEIGHTS = (0.2126, 0.7152, 0.0722)  # red, green, blue (WCAG 2.2 relative luminance)
+_CONTRAST_OFFSET = 0.05
 OPPONENT_LABEL = {
     "random": "Random legal moves",
     "idle": "Idle (never plays; sanity check)",
@@ -89,10 +107,29 @@ OPPONENT_LABEL = {
 TEACHER_WIN = 0.445  # mirrored built-in bot vs bot, same deck, 200 games (sim/bench_teacher.py)
 
 
+def relative_luminance(colour: str) -> float:
+    """Return the WCAG 2.2 relative luminance (0 = black, 1 = white) of an sRGB ``#rrggbb`` colour."""
+    digits = colour.lstrip("#")
+    total = 0.0
+    for weight, start in zip(_LUMINANCE_WEIGHTS, range(0, len(digits), 2), strict=True):
+        channel = int(digits[start : start + 2], 16) / 255
+        if channel <= _SRGB_LINEAR_THRESHOLD:
+            total += weight * channel / 12.92
+        else:
+            total += weight * ((channel + 0.055) / 1.055) ** 2.4
+    return total
+
+
+def contrast_ratio(first: str, second: str) -> float:
+    """Return the WCAG 2.2 contrast ratio (1 to 21) between two ``#rrggbb`` colours."""
+    low, high = sorted((relative_luminance(first), relative_luminance(second)))
+    return (high + _CONTRAST_OFFSET) / (low + _CONTRAST_OFFSET)
+
+
 def read_jsonl(path: Path) -> list[dict[str, Any]]:
     """Rows of a JSON-lines file; malformed lines (e.g. a half-written last line) are skipped."""
     try:
-        with open(path, "rb") as f:
+        with path.open("rb") as f:
             size = f.seek(0, os.SEEK_END)
             f.seek(max(0, size - MAX_JSONL_BYTES))
             blob = f.read(MAX_JSONL_BYTES)
@@ -114,13 +151,27 @@ def read_jsonl(path: Path) -> list[dict[str, Any]]:
     return rows
 
 
+def _read_bounded(path: Path, limit: int) -> bytes | None:
+    """The whole file, or None if it is missing, unreadable or longer than `limit` bytes.
+
+    Reads at most limit + 1 bytes, so a file that grows after it was opened is still refused.
+    """
+    try:
+        with path.open("rb") as f:
+            blob = f.read(limit + 1)
+    except OSError:
+        return None
+    return blob if len(blob) <= limit else None
+
+
 def read_json(path: Path) -> dict[str, Any] | None:
     """A JSON object from disk, or None if the file is missing, too large, unreadable or not an object."""
+    blob = _read_bounded(path, MAX_JSON_BYTES)
+    if blob is None:
+        return None
     try:
-        if path.stat().st_size > MAX_JSON_BYTES:
-            return None
-        data = json.loads(path.read_bytes())
-    except (OSError, json.JSONDecodeError, UnicodeDecodeError):
+        data = json.loads(blob)
+    except (json.JSONDecodeError, UnicodeDecodeError):
         return None
     return data if isinstance(data, dict) else None
 
@@ -132,6 +183,7 @@ def load_card_names(path: Path = CARDS) -> dict[str, str]:
 
 
 def card_name(card: str | None, names: dict[str, str]) -> str:
+    """Display name of a card id; the id itself if it has no name, "unknown" if there is no card."""
     return names.get(card, card) if card else "unknown"
 
 
@@ -212,7 +264,7 @@ def final_results(final_path: Path | None = None, init_path: Path | None = None)
                 "Untrained (epoch 0)": r0.get("win_rate"),
                 "Final model": r["win_rate"],
                 "Wins": f"{r['wins']}/{r['games']}",
-                "95% CI": f"{lo:.1%}-{hi:.1%}" if lo is not None else "",
+                "95% confidence interval": f"{lo:.1%}-{hi:.1%}" if lo is not None else "",
             }
         )
     return pd.DataFrame(rows)
@@ -228,7 +280,7 @@ def controls_enabled(env: Mapping[str, str] | None = None) -> bool:
     return value.strip().lower() in TRUTHY
 
 
-def safe_stream_url(url: Any) -> str | None:
+def safe_stream_url(url: object) -> str | None:
     """Return `url` only if it is an http(s) URL on this machine; it is embedded in an <img> tag."""
     if not isinstance(url, str):
         return None
@@ -244,19 +296,36 @@ def safe_stream_url(url: Any) -> str | None:
     return f"{parsed.scheme}://{hostname}" + (f":{port}" if port else "")
 
 
-def _finite(x: Any, lo: float = -math.inf, hi: float = math.inf) -> bool:
+def _finite(x: object, lo: float = -math.inf, hi: float = math.inf) -> bool:
+    """True for a real, finite number in [lo, hi]; bools do not count as numbers."""
     return isinstance(x, (int, float)) and not isinstance(x, bool) and math.isfinite(x) and lo <= x <= hi
 
 
-def _int_in(x: Any, lo: int, hi: int) -> bool:
+def _int_in(x: object, lo: int, hi: int) -> bool:
+    """True for an int (not a bool) in [lo, hi]."""
     return isinstance(x, int) and not isinstance(x, bool) and lo <= x <= hi
 
 
 CARD_ID_RE = re.compile(r"[a-z0-9][a-z0-9-]{0,39}")  # card ids as in config/cards.json, e.g. "mini-pekka"
 
 
-def _card_or_none(x: Any) -> bool:
+def _card_or_none(x: object) -> bool:
+    """True for None or a well-formed card id."""
     return x is None or (isinstance(x, str) and CARD_ID_RE.fullmatch(x) is not None)
+
+
+def _is_tile(v: object) -> bool:
+    """True for a [col, row] list that names a tile inside the arena."""
+    if not isinstance(v, list):
+        return False
+    match v:
+        case [col, row]:
+            return _int_in(col, 0, COLS - 1) and _int_in(row, 0, ROWS - 1)
+        case _:
+            return False
+
+
+MAX_SKIP_CHARS = 120  # longest "why the play was held back" note the page will show
 
 
 NULLABLE_LIVE_FIELDS = frozenset(
@@ -272,7 +341,7 @@ def sanitize_live_state(state: dict[str, Any] | None) -> dict[str, Any] | None:
     """
     if not isinstance(state, dict) or not _finite(state.get("ts")):
         return None
-    checks = {
+    checks: dict[str, Callable[[object], bool]] = {
         "mode": lambda v: v in ("LIVE", "DRY-RUN"),
         "paused": lambda v: isinstance(v, bool),
         "in_battle": lambda v: isinstance(v, bool),
@@ -282,18 +351,14 @@ def sanitize_live_state(state: dict[str, Any] | None) -> dict[str, Any] | None:
         "card": _card_or_none,
         "next_card": _card_or_none,
         "tile_card": _card_or_none,
-        "skip": lambda v: v is None or (isinstance(v, str) and len(v) <= 120),
+        "skip": lambda v: v is None or (isinstance(v, str) and len(v) <= MAX_SKIP_CHARS),
         "units": lambda v: _int_in(v, 0, 1000),
         "elixir": lambda v: _finite(v, 0, 10),
         "tile_max": lambda v: _finite(v, 0, 1),
         "hand": lambda v: isinstance(v, list) and len(v) == N_HAND_SLOTS and all(map(_card_or_none, v)),
         "probs": lambda v: isinstance(v, list) and len(v) == N_GATE and all(_finite(x, 0, 1) for x in v),
-        "tile": lambda v: (
-            isinstance(v, list) and len(v) == 2 and _int_in(v[0], 0, COLS - 1) and _int_in(v[1], 0, ROWS - 1)
-        ),
-        "tile_best": lambda v: (
-            isinstance(v, list) and len(v) == 2 and _int_in(v[0], 0, COLS - 1) and _int_in(v[1], 0, ROWS - 1)
-        ),
+        "tile": _is_tile,
+        "tile_best": _is_tile,
         "tile_probs": lambda v: isinstance(v, list) and len(v) == TILES and all(_finite(x, 0, 1) for x in v),
         "towers": lambda v: (
             isinstance(v, dict)
@@ -303,7 +368,7 @@ def sanitize_live_state(state: dict[str, Any] | None) -> dict[str, Any] | None:
         ),
         "latency_ms": lambda v: isinstance(v, dict) and all(_finite(x, 0) for x in v.values()),
     }
-    clean = {"ts": float(state["ts"])}
+    clean: dict[str, Any] = {"ts": float(state["ts"])}
     for key, ok in checks.items():
         value = state.get(key)
         if value is not None and ok(value):
@@ -406,12 +471,7 @@ def has_heatmap(row: pd.Series) -> bool:
 
 def read_frame(path: Path, max_bytes: int = 4 * MAX_JSON_BYTES) -> bytes | None:
     """The last captured phone frame (JPEG bytes), or None if missing, unreadable or implausibly large."""
-    try:
-        if path.stat().st_size > max_bytes:
-            return None
-        return path.read_bytes()
-    except OSError:
-        return None
+    return _read_bounded(path, max_bytes)
 
 
 def stage_latency(df: pd.DataFrame, stages: tuple[str, ...] = ("capture", "perceive", "model", "act")) -> pd.DataFrame:
