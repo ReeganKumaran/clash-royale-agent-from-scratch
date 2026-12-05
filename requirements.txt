@@ -1,0 +1,15 @@
+# Runtime dependencies, pinned to the versions used for the shipped training run and evaluations
+# (Python 3.14, macOS / Apple Silicon; CI also runs them on Linux).
+torch==2.15.0
+numpy==2.5.5
+pandas==3.1.2
+matplotlib==3.11.2
+streamlit==1.68.0
+altair==6.3.0
+# live play on an Android phone (screen capture, perception, taps)
+opencv-python==5.1.0.95
+pillow==13.0.0
+adbutils==2.12.0
+av==19.0.2
+# optional, only for live/train_yolo.py (no shipped result depends on it):
+# ultralytics==8.4.226
