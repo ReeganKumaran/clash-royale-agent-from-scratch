@@ -16,6 +16,7 @@ import cv2
 
 from live.calibrate import Calibration
 from live.device import open_capture, pick_serial
+from live.obs_builder import CARD_IDS
 from live.perception import TEMPLATES
 
 
@@ -25,12 +26,15 @@ def main():
     ap.add_argument("--serial")
     a = ap.parse_args()
     deck = a.deck.split(",")
+    unknown = [c for c in deck if c not in CARD_IDS]  # card ids become folder names under templates/hand/
+    if unknown:
+        ap.error(f"unknown card ids {unknown}; choose from config/cards.json")
     cal0 = Calibration.load()
     cap = open_capture(pick_serial(a.serial))
     print("deck:", ", ".join(f"{i}={c}" for i, c in enumerate(deck)))
     while True:
         img = cap.grab()
-        cal = cal0 if tuple(cal0.size) == (img.shape[1], img.shape[0]) else cal0.scaled_to(img.shape[1], img.shape[0])
+        cal = cal0.for_image(img)
         crops = [cal.hand_crop(img, s) for s in range(4)]
         strip = cv2.hconcat([cv2.resize(c, (128, 160)) for c in crops])
         for s in range(4):

@@ -70,40 +70,54 @@ def _finite(v: Any, lo: float, hi: float, default: float) -> float:
     return min(max(f, lo), hi)
 
 
-def sanitize_state(p: dict[str, Any]) -> dict[str, Any]:
+MAX_UNITS_IN = 256  # perceived units looked at per frame (only MAX_ENTITIES reach the observation)
+
+
+def _seq(v: Any) -> list:
+    """`v` as a list if it is a list or tuple, else empty (a string is not a sequence of readings)."""
+    return list(v) if isinstance(v, (list, tuple)) else []
+
+
+def _card(v: Any) -> str | None:
+    """A known card id, or None (also for unhashable or non-string junk)."""
+    return v if isinstance(v, str) and v in CARD_INDEX else None
+
+
+def _clean_unit(u: Any) -> dict[str, Any] | None:
+    if not isinstance(u, dict) or _card(u.get("card")) is None or u.get("side") not in SIDES:
+        return None
+    return {
+        "card": u["card"],
+        "side": u["side"],
+        "x": _finite(u.get("x"), 0.0, COLS, COLS / 2),
+        "y": _finite(u.get("y"), 0.0, ROWS, ROWS / 2),
+        "hp": _finite(u.get("hp", 1.0), 0.0, 1.0, 1.0),
+    }
+
+
+def sanitize_state(p: Any) -> dict[str, Any]:
     """Validate and clamp a perceived state before it reaches the policy.
 
-    Perception reads pixels, so every field is treated as untrusted: numbers are clamped to their
-    legal range, unknown card ids and sides are dropped, and missing towers count as destroyed.
+    Perception reads pixels, so every field is treated as untrusted: containers must have the
+    expected type, numbers are clamped to their legal range, unknown or malformed card ids and
+    sides are dropped, the unit list is capped, and missing towers count as destroyed.
     """
-    towers = p.get("towers") or {}
+    p = p if isinstance(p, dict) else {}
+    towers = p.get("towers") if isinstance(p.get("towers"), dict) else {}
     clean_towers = {}
     for side in SIDES:
-        hp = list(towers.get(side) or [])[:3]
+        hp = _seq(towers.get(side))[:3]
         hp += [0.0] * (3 - len(hp))
         clean_towers[side] = [_finite(h, 0.0, 1.0, 0.0) for h in hp]
-    hand = list(p.get("hand") or [])[:SLOTS]
+    hand = _seq(p.get("hand"))[:SLOTS]
     hand += [None] * (SLOTS - len(hand))
-    units = []
-    for u in p.get("units") or []:
-        if not isinstance(u, dict) or u.get("card") not in CARD_INDEX or u.get("side") not in SIDES:
-            continue
-        units.append(
-            {
-                "card": u["card"],
-                "side": u["side"],
-                "x": _finite(u.get("x"), 0.0, COLS, COLS / 2),
-                "y": _finite(u.get("y"), 0.0, ROWS, ROWS / 2),
-                "hp": _finite(u.get("hp", 1.0), 0.0, 1.0, 1.0),
-            }
-        )
-    next_card = p.get("next_card")
+    units = [c for c in map(_clean_unit, _seq(p.get("units"))[:MAX_UNITS_IN]) if c is not None]
     return {
         "elixir": _finite(p.get("elixir"), 0.0, MAX_ELIXIR, 0.0),
         "time": _finite(p.get("time", 0.0), 0.0, MATCH_SECONDS, 0.0),
         "towers": clean_towers,
-        "hand": [c if c in CARD_INDEX else None for c in hand],
-        "next_card": next_card if next_card in CARD_INDEX else None,
+        "hand": [_card(c) for c in hand],
+        "next_card": _card(p.get("next_card")),
         "units": units,
     }
 

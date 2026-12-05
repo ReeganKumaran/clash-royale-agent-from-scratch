@@ -81,6 +81,11 @@ class Calibration:
         x0, y0 = int(cx - self.card_w / 2), int(cy - self.card_h / 2)
         return img[max(0, y0) : y0 + self.card_h, max(0, x0) : x0 + self.card_w]
 
+    def for_image(self, img: np.ndarray) -> Calibration:
+        """This calibration if `img` has the calibrated size, else one rescaled to the image's size."""
+        h, w = img.shape[:2]
+        return self if tuple(self.size) == (w, h) else self.scaled_to(w, h)
+
     def scaled_to(self, w: int, h: int) -> Calibration:
         """Calibration for a different capture resolution (e.g. scrcpy max_size)."""
         sx, sy = w / self.size[0], h / self.size[1]
@@ -127,28 +132,67 @@ def draw_grid(img: np.ndarray, cal: Calibration) -> np.ndarray:
     return out
 
 
+def _capture_source(a: argparse.Namespace) -> tuple[np.ndarray, tuple[int, int] | None]:
+    """The screenshot to calibrate on (from --image or the phone) and the device screen size, if known."""
+    if a.image:
+        img = cv2.imread(a.image)
+        if img is None:
+            raise SystemExit(f"could not read image {a.image}")
+        return img, None
+    from live.device import ScreencapCapture, pick_serial, screen_size
+
+    serial = pick_serial(a.serial)
+    img = ScreencapCapture(serial).grab()
+    (ROOT / "config").mkdir(exist_ok=True)
+    cv2.imwrite(str(ROOT / "config" / "calibration_src.png"), img)
+    return img, screen_size(serial)
+
+
+def _points_to_config(pts: list[list[float]], w: int, h: int) -> dict:
+    """Calibration dict from the clicked points so far (placeholders for points not clicked yet)."""
+    return {
+        "arena_corners": pts[:4],
+        "hand_slots": pts[4:8] if len(pts) >= 8 else [[0, 0], [1, 0], [2, 0], [3, 0]],
+        "elixir_bar": pts[8:10] if len(pts) >= 10 else [[0, 0], [1, 0]],
+        "image_size": [w, h],
+    }
+
+
+def _render_clicks(img: np.ndarray, pts: list[list[float]], scale: float) -> np.ndarray:
+    """Downscaled view with numbered clicks, the grid once all points are in, and the next instruction."""
+    h, w = img.shape[:2]
+    base = draw_grid(img, Calibration(_points_to_config(pts, w, h))) if len(pts) >= len(STEPS) else img
+    view = cv2.resize(base, (int(w * scale), int(h * scale)))
+    for i, (x, y) in enumerate(pts):
+        pt = (int(x * scale), int(y * scale))
+        cv2.circle(view, pt, 5, (0, 255, 0), -1)
+        cv2.putText(view, str(i + 1), (pt[0] + 6, pt[1] - 6), cv2.FONT_HERSHEY_SIMPLEX, 0.5, (0, 255, 0), 1)
+    msg = f"click {len(pts) + 1}/10: {STEPS[len(pts)]}" if len(pts) < len(STEPS) else "done: press s to save"
+    cv2.rectangle(view, (0, 0), (view.shape[1], 26), (0, 0, 0), -1)
+    cv2.putText(view, msg, (6, 18), cv2.FONT_HERSHEY_SIMPLEX, 0.55, (255, 255, 255), 1)
+    return view
+
+
+def _save(img: np.ndarray, pts: list[list[float]], device_size: tuple[int, int] | None) -> None:
+    h, w = img.shape[:2]
+    d = {**_points_to_config(pts, w, h), "device_size": list(device_size) if device_size else [w, h]}
+    CAL.parent.mkdir(exist_ok=True)
+    CAL.write_text(json.dumps(d, indent=1))
+    cv2.imwrite(str(CAL.with_suffix(".png")), draw_grid(img, Calibration(d)))
+    print(f"saved {CAL} and {CAL.with_suffix('.png')}")
+
+
 def main() -> None:
     """Interactive click-through calibration; see the module docstring."""
-    ap = argparse.ArgumentParser()
+    ap = argparse.ArgumentParser(description="Click-through phone calibration.")
     ap.add_argument("--image")
     ap.add_argument("--serial")
     a = ap.parse_args()
-    device_size = None
-    if a.image:
-        img = cv2.imread(a.image)
-    else:
-        from live.device import ScreencapCapture, pick_serial, screen_size
-
-        serial = pick_serial(a.serial)
-        device_size = screen_size(serial)
-        img = ScreencapCapture(serial).grab()
-        (ROOT / "config").mkdir(exist_ok=True)
-        cv2.imwrite(str(ROOT / "config" / "calibration_src.png"), img)
-    h, w = img.shape[:2]
-    scale = min(1.0, 900 / h)
+    img, device_size = _capture_source(a)
+    scale = min(1.0, 900 / img.shape[0])
     pts: list[list[float]] = []
 
-    def on_mouse(ev, x, y, *_):
+    def on_mouse(ev: int, x: int, y: int, *_: object) -> None:
         if ev == cv2.EVENT_LBUTTONDOWN and len(pts) < len(STEPS):
             pts.append([x / scale, y / scale])
 
@@ -156,34 +200,7 @@ def main() -> None:
     cv2.namedWindow(win)
     cv2.setMouseCallback(win, on_mouse)
     while True:
-        view = cv2.resize(img, (int(w * scale), int(h * scale)))
-        for i, (x, y) in enumerate(pts):
-            cv2.circle(view, (int(x * scale), int(y * scale)), 5, (0, 255, 0), -1)
-            cv2.putText(
-                view,
-                str(i + 1),
-                (int(x * scale) + 6, int(y * scale) - 6),
-                cv2.FONT_HERSHEY_SIMPLEX,
-                0.5,
-                (0, 255, 0),
-                1,
-            )
-        if len(pts) >= 4:
-            tmp = Calibration(
-                {
-                    "arena_corners": pts[:4],
-                    "hand_slots": pts[4:8] if len(pts) >= 8 else [[0, 0], [1, 0], [2, 0], [3, 0]],
-                    "elixir_bar": pts[8:10] if len(pts) >= 10 else [[0, 0], [1, 0]],
-                    "image_size": [w, h],
-                }
-            )
-            g = draw_grid(img, tmp) if len(pts) >= 10 else img
-            if len(pts) >= 10:
-                view = cv2.resize(g, (int(w * scale), int(h * scale)))
-        msg = f"click {len(pts) + 1}/10: {STEPS[len(pts)]}" if len(pts) < len(STEPS) else "done: press s to save"
-        cv2.rectangle(view, (0, 0), (view.shape[1], 26), (0, 0, 0), -1)
-        cv2.putText(view, msg, (6, 18), cv2.FONT_HERSHEY_SIMPLEX, 0.55, (255, 255, 255), 1)
-        cv2.imshow(win, view)
+        cv2.imshow(win, _render_clicks(img, pts, scale))
         k = cv2.waitKey(30) & 0xFF
         if k == ord("u") and pts:
             pts.pop()
@@ -192,17 +209,7 @@ def main() -> None:
         elif k == ord("q"):
             break
         elif k == ord("s") and len(pts) == len(STEPS):
-            d = {
-                "arena_corners": pts[:4],
-                "hand_slots": pts[4:8],
-                "elixir_bar": pts[8:10],
-                "image_size": [w, h],
-                "device_size": list(device_size) if device_size else [w, h],
-            }
-            CAL.parent.mkdir(exist_ok=True)
-            CAL.write_text(json.dumps(d, indent=1))
-            cv2.imwrite(str(CAL.with_suffix(".png")), draw_grid(img, Calibration(d)))
-            print(f"saved {CAL} and {CAL.with_suffix('.png')}")
+            _save(img, pts, device_size)
             break
     cv2.destroyAllWindows()
 

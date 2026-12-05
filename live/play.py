@@ -14,22 +14,28 @@ from __future__ import annotations
 
 import argparse
 import json
+import logging
 import os
-import threading
 import time
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from collections.abc import Callable
+from dataclasses import dataclass, field
 from pathlib import Path
+from typing import Any
 
 import cv2
 import numpy as np
 import torch
 
-from agent.common import EVAL_TEMPS, load_policy
+from agent.common import EVAL_TEMPS, load_policy, non_negative_float, positive_float
 from live.calibrate import Calibration
-from live.device import Tapper, open_capture, pick_serial
+from live.device import Capture, Tapper, open_capture, pick_serial
+from live.locks import acquire_pidfile
 from live.obs_builder import CARD_META, build_mask, build_obs
 from live.perception import Perceiver, draw_perception, read_elixir, screen_state
+from live.render import draw_intent, render_map
+from live.stream import Streamer
 
+log = logging.getLogger(__name__)
 ROOT = Path(__file__).resolve().parent.parent
 LIVE_LOG = ROOT / "runs" / "live.jsonl"
 LIVE_FRAME = ROOT / "runs" / "live_frame.jpg"  # latest annotated phone frame, for the dashboard
@@ -50,150 +56,8 @@ MY_HALF_ROW = 16.5  # tile rows below this (larger y) are my side of the river
 EMERGENCY_ROW, EMERGENCY_ENEMIES, EMERGENCY_ELIXIR = 21.0, 4, 9.5
 
 
-def draw_intent(
-    img: np.ndarray,
-    cal: Calibration,
-    action: int,
-    p: np.ndarray,
-    card: str | None,
-    conf: float,
-    lat_ms: float,
-    dry: bool,
-) -> np.ndarray:
-    """Draw the chosen action (card slot -> tile arrow) or "wait" plus latency onto ``img`` in place."""
-    out = img
-    if action > 0:
-        slot, t = (action - 1) // TILES, (action - 1) % TILES
-        col, row = t % COLS, t // COLS
-        sx, sy = map(int, cal.hand[slot])
-        cv2.rectangle(
-            out,
-            (int(sx - cal.card_w / 2), int(sy - cal.card_h / 2)),
-            (int(sx + cal.card_w / 2), int(sy + cal.card_h / 2)),
-            (0, 255, 255),
-            4,
-        )
-        corners = [cal.tile_to_px(col + dx, row + dy) for dx, dy in ((0, 0), (1, 0), (1, 1), (0, 1))]
-        cv2.polylines(out, [np.int32(corners)], True, (0, 255, 255), 3)
-        tx, ty = map(int, cal.tile_center_px(col, row))
-        cv2.arrowedLine(out, (sx, int(sy - cal.card_h / 2)), (tx, ty), (0, 255, 255), 2, tipLength=0.04)
-        label = f"{card} -> ({col},{row})  p_play {1 - p[0]:.2f} tile {conf:.2f}"
-    else:
-        label = f"wait  p_wait {p[0]:.2f}"
-    label += f"  |  {lat_ms:.0f} ms  {'DRY-RUN' if dry else 'LIVE'}"
-    y = out.shape[0] - 20
-    cv2.putText(out, label, (10, y), cv2.FONT_HERSHEY_SIMPLEX, 0.7, (0, 0, 0), 5)
-    cv2.putText(out, label, (10, y), cv2.FONT_HERSHEY_SIMPLEX, 0.7, (0, 255, 255), 2)
-    return out
-
-
-STREAM_PORT = 8502
 # phone-deck card -> the training-deck card the policy should be shown in its place
 HAND_ALIAS = {"minions": "baby-dragon"}
-
-
-class Streamer:
-    """Tiny MJPEG server (http://127.0.0.1:8502/phone and /map) so the dashboard shows smooth
-    video straight from the agent instead of reloading a file once a second."""
-
-    def __init__(self, port: int = STREAM_PORT):
-        self.frames, self.seq, self.cond, self.ok = {}, {}, threading.Condition(), False
-        outer = self
-
-        class H(BaseHTTPRequestHandler):
-            def log_message(self, *args):
-                pass
-
-            def do_GET(self):
-                name = self.path.split("?")[0].strip("/")
-                if name not in ("phone", "map"):
-                    self.send_response(404)
-                    self.end_headers()
-                    return
-                self.send_response(200)
-                self.send_header("Content-Type", "multipart/x-mixed-replace; boundary=frame")
-                self.send_header("Cache-Control", "no-store")
-                self.end_headers()
-                last = -1
-                try:
-                    while True:
-                        with outer.cond:  # wait for a new frame; resend the last one every second as keep-alive
-                            outer.cond.wait_for(lambda last=last: outer.seq.get(name, 0) != last, timeout=1.0)
-                            data, last = outer.frames.get(name), outer.seq.get(name, 0)
-                        if data is None:
-                            continue
-                        self.wfile.write(
-                            b"--frame\r\nContent-Type: image/jpeg\r\nContent-Length: "
-                            + str(len(data)).encode()
-                            + b"\r\n\r\n"
-                            + data
-                            + b"\r\n"
-                        )
-                except OSError:
-                    pass  # viewer went away
-
-        try:
-            self.srv = ThreadingHTTPServer(("127.0.0.1", port), H)
-            self.srv.daemon_threads = True
-            threading.Thread(target=self.srv.serve_forever, daemon=True).start()
-            self.ok = True
-        except OSError as e:
-            print(f"[stream] port {port} unavailable ({e}); the dashboard will fall back to snapshots", flush=True)
-
-    def push(self, name: str, img: np.ndarray, quality: int = 78) -> None:
-        """JPEG-encode ``img`` and hand it to every viewer of stream ``name``."""
-        if not self.ok:
-            return
-        ok, buf = cv2.imencode(".jpg", img, [cv2.IMWRITE_JPEG_QUALITY, quality])
-        if ok:
-            with self.cond:
-                self.frames[name] = buf.tobytes()
-                self.seq[name] = self.seq.get(name, 0) + 1
-                self.cond.notify_all()
-
-
-_BRIDGE_COLS = (2, 3, 4, 13, 14, 15)
-_TOWERS = [  # (col0, row0, col1, row1, mine?)
-    (2, 5, 5, 8, False),
-    (13, 5, 16, 8, False),
-    (7, 1, 11, 5, False),
-    (2, 24, 5, 27, True),
-    (13, 24, 16, 27, True),
-    (7, 27, 11, 31, True),
-]
-
-
-def render_map(tile_probs=None, chosen: tuple[int, int] | None = None, enemies=(), cell: int = 14) -> np.ndarray:
-    """Placement map as an image: 18x32 tiles, darker blue = more likely tile for the shown card.
-    Colours are scaled to the most likely tile. Top = enemy side."""
-    w, h = COLS * cell, ROWS * cell
-    img = np.full((h, w, 3), (234, 243, 238), np.uint8)  # light arena background (BGR)
-    if tile_probs is not None:
-        pr = np.asarray(tile_probs, np.float32).reshape(ROWS, COLS)
-        t = np.clip(pr / max(float(pr.max()), 1e-6), 0, 1) ** 0.6
-        lo, hi = np.array([234, 243, 238], np.float32), np.array([156, 81, 8], np.float32)  # -> #08519c
-        for r, c in zip(*np.nonzero(pr > 0.002), strict=True):  # row/col index arrays of equal length
-            col = (lo + (hi - lo) * t[r, c]).astype(int).tolist()
-            cv2.rectangle(img, (c * cell, r * cell), ((c + 1) * cell - 1, (r + 1) * cell - 1), col, -1)
-    for r in (15, 16):  # river, with gaps at the bridges
-        for c in range(COLS):
-            if c not in _BRIDGE_COLS:
-                roi = img[r * cell : (r + 1) * cell, c * cell : (c + 1) * cell]
-                roi[:] = (0.45 * roi + 0.55 * np.array([229, 178, 127])).astype(np.uint8)
-    for k in range(1, COLS):
-        cv2.line(img, (k * cell, 0), (k * cell, h), (215, 224, 219), 1)
-    for k in range(1, ROWS):
-        cv2.line(img, (0, k * cell), (w, k * cell), (215, 224, 219), 1)
-    for c0, r0, c1, r1, mine in _TOWERS:
-        cv2.rectangle(img, (c0 * cell, r0 * cell), (c1 * cell, r1 * cell), (224, 125, 37) if mine else (71, 70, 236), 2)
-    for ex, ey in enemies:  # enemy troops the agent currently sees
-        cv2.circle(img, (int(ex * cell), int(ey * cell)), 5, (255, 255, 255), -1)
-        cv2.circle(img, (int(ex * cell), int(ey * cell)), 4, (60, 50, 225), -1)
-    if chosen is not None:
-        c, r = chosen
-        cv2.rectangle(img, (c * cell - 2, r * cell - 2), ((c + 1) * cell + 1, (r + 1) * cell + 1), (0, 0, 0), 3)
-        cv2.rectangle(img, (c * cell - 2, r * cell - 2), ((c + 1) * cell + 1, (r + 1) * cell + 1), (0, 220, 255), 1)
-    return img
 
 
 def publish(view: np.ndarray, state: dict) -> None:
@@ -207,9 +71,17 @@ def publish(view: np.ndarray, state: dict) -> None:
     os.replace(tmp, LIVE_STATE)
 
 
+def _elixir(value: str) -> float:
+    """argparse type for --reserve: an elixir amount in [0, 10]."""
+    x = non_negative_float(value)
+    if x > 10:
+        raise argparse.ArgumentTypeError(f"elixir must be in [0, 10], got {value}")
+    return x
+
+
 def _build_arg_parser() -> argparse.ArgumentParser:
     """Build CLI argument parser for live play."""
-    ap = argparse.ArgumentParser()
+    ap = argparse.ArgumentParser(description="Live play on a phone (Training Camp / Friendly Battles only).")
     ap.add_argument("--ckpt", required=True)
     ap.add_argument(
         "--dismiss-tutorial",
@@ -221,16 +93,20 @@ def _build_arg_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="headless: watch it in the dashboard instead; stop with `touch runs/live.stop`",
     )
-    ap.add_argument("--publish-hz", type=float, default=4.0, help="how often the dashboard frame/state is refreshed")
+    ap.add_argument(
+        "--publish-hz", type=positive_float, default=4.0, help="how often the dashboard frame/state is refreshed"
+    )
     ap.add_argument("--dry-run", action="store_true")
     ap.add_argument("--deck", default=DEFAULT_DECK, help="comma list, or 'auto' = every card that has templates")
     ap.add_argument("--serial")
-    ap.add_argument("--capture", default="auto")
-    ap.add_argument("--min-interval", type=float, default=0.5)
-    ap.add_argument("--tap-gap", type=float, default=0.08, help="seconds between the card tap and the tile tap")
+    ap.add_argument("--capture", default="auto", choices=("auto", "scrcpy", "screencap"))
+    ap.add_argument("--min-interval", type=non_negative_float, default=0.5)
+    ap.add_argument(
+        "--tap-gap", type=non_negative_float, default=0.08, help="seconds between the card tap and the tile tap"
+    )
     ap.add_argument(
         "--reserve",
-        type=float,
+        type=_elixir,
         default=0.0,
         help="hand-written guard, not learned: keep this much elixir after a play unless it is an emergency "
         "(enemy within reach of my towers, 4+ enemies on my side, or elixir nearly full). 0 = off",
@@ -263,12 +139,16 @@ def _commit_action(
     a: argparse.Namespace,
     paused: bool,
     last_action_t: float,
-    cap: object,
-    cal: Calibration,
+    cap: Capture,
     cal0: Calibration,
     tapper: Tapper | None,
+    still_valid: Callable[[np.ndarray, int, str], str | None] | None = None,
 ) -> tuple[bool, str | None, str | None, int, float]:
-    """Evaluate reserve/interval guards and tap card+tile if not dry-run."""
+    """Evaluate reserve/interval guards and tap card+tile if not dry-run.
+
+    Just before tapping, a fresh frame is checked again: enough elixir, and (via `still_valid`) the
+    battle still on screen with the chosen card still in its slot. Any change cancels the tap.
+    """
     on_my_half = [u["y"] for u in p["units"] if u["side"] == "enemy" and u["y"] > MY_HALF_ROW]
     n_enemy_my_half, deepest_enemy = len(on_my_half), max(on_my_half, default=0.0)
     if action <= 0:
@@ -289,14 +169,12 @@ def _commit_action(
         skip_reason = "paused"
     elif not a.dry_run and tapper is not None:
         fresh = cap.grab()
-        active_cal = (
-            cal
-            if tuple(cal.size) == (fresh.shape[1], fresh.shape[0])
-            else cal0.scaled_to(fresh.shape[1], fresh.shape[0])
-        )
-        el = read_elixir(fresh, active_cal)
+        el = read_elixir(fresh, cal0.for_image(fresh))
+        changed = still_valid(fresh, slot, card) if still_valid else None
         if el + 0.05 < CARD_META[card]["cost"]:
             skip_reason = f"elixir {el:.1f} < {CARD_META[card]['cost']}"
+        elif changed:
+            skip_reason = changed
         else:
             sx, sy = cal0.to_device(*cal0.hand[slot])
             tx, ty = cal0.to_device(*cal0.tile_center_px(t % COLS, t // COLS))
@@ -362,195 +240,323 @@ def _build_log_row(
     }
 
 
+def load_dialog_config(path: Path = ROOT / "config" / "launcher.json") -> tuple[list | None, list | None]:
+    """(tutorial dialog region, tap point) from config/launcher.json; (None, None) if unavailable."""
+    try:
+        cfg = json.loads(path.read_text())
+    except (OSError, json.JSONDecodeError) as e:
+        log.warning("no tutorial-dialog settings (%s): speech bubbles will not be dismissed", e)
+        return None, None
+    return cfg.get("tutorial_dialog_roi"), cfg.get("taps", {}).get("tutorial_dialog")
+
+
+def show_slot(action: int, probs: np.ndarray, have_obs: bool) -> int | None:
+    """Hand slot whose placement map to show: the played card, else the likeliest card, else none."""
+    if action > 0:
+        return (action - 1) // TILES
+    if have_obs and float(probs[1:].max()) > 0:
+        return int(probs[1:].argmax())
+    return None
+
+
+@dataclass
+class _LoopClock:
+    """Timestamps and counters the play loop keeps between frames."""
+
+    last_action: float = 0.0
+    last_frame: float = 0.0
+    last_publish: float = 0.0
+    last_dismiss: float = 0.0
+    last_unlabeled: float = 0.0
+    n_unlabeled: int = 0
+    last_battle_screen: float = 0.0
+    last_stream: float = 0.0
+    last_map: float = 0.0
+    fps: float = 0.0
+    last_tick: float = field(default_factory=time.time)
+
+
+@dataclass
+class _Frame:
+    """Everything one loop iteration learned and decided, for drawing, streaming and logging."""
+
+    img: np.ndarray
+    p: dict
+    scr: dict[str, bool]
+    in_battle: bool
+    action: int = 0
+    probs: np.ndarray = field(default_factory=lambda: np.array([1.0, 0, 0, 0, 0]))
+    conf: float = 0.0
+    obs_t: torch.Tensor | None = None
+    mask_t: torch.Tensor | None = None
+    card: str | None = None
+    skip: str | None = None
+    tapped: bool = False
+    row: dict = field(default_factory=dict)
+    latency_ms: float = 0.0
+
+
+class LiveSession:
+    """The capture -> perceive -> policy -> tap loop, one method per stage."""
+
+    def __init__(self, a: argparse.Namespace) -> None:
+        self.a = a
+        self.cap: Capture | None = None
+        self.tapper: Tapper | None = None
+        self.streamer: Streamer | None = None
+        self.policy, self.meta = load_policy(ROOT / a.ckpt, torch.device("cpu"))
+        serial = pick_serial(a.serial)
+        try:
+            self._open(serial)
+        except BaseException:
+            self.close()  # release whatever was already opened (phone capture, tap shell, port)
+            raise
+
+    def _open(self, serial: str) -> None:
+        a = self.a
+        self.cap = open_capture(serial, a.capture)
+        self.tapper = None if a.dry_run else Tapper(serial)
+        self.cal0 = Calibration.load()
+        from live.perception import TEMPLATES
+
+        deck = sorted(d.name for d in TEMPLATES.iterdir() if d.is_dir()) if a.deck == "auto" else a.deck.split(",")
+        self.per = Perceiver(self.cal0, deck)
+        self.dialog_roi, self.dialog_tap = load_dialog_config()
+        self.clock = _LoopClock()
+        self.paused = False
+        self.map_probs: np.ndarray | None = None
+        self.map_card: str | None = None
+        self.streamer = Streamer()
+        self.streamer.push("map", render_map())
+
+    # ------------------------------------------------------------------ loop
+    def run(self) -> None:
+        """Loop until q, the stop file (runs/live.stop), or Ctrl-C."""
+        LIVE_LOG.parent.mkdir(exist_ok=True)
+        if not acquire_pidfile(LIVE_PID):
+            raise SystemExit("another live agent is already running (runs/live.pid); stop it first")
+        LIVE_STOP.unlink(missing_ok=True)
+        mode = "DRY-RUN" if self.a.dry_run else "LIVE"
+        print(f"policy {self.a.ckpt} ({self.meta}), capture={self.cap.name}, mode={mode}; press c at battle start")
+        with open(LIVE_LOG, "a") as logf:
+            while not self._stop_requested():
+                self._wait_for_new_frame()
+                fr = self.step()
+                logf.write(json.dumps(fr.row) + "\n")
+                logf.flush()
+                view = self._render(fr)
+                self._push_streams(view, fr)
+                self._publish(view, fr)
+                if not self.a.no_window and not self._window(view):
+                    break
+
+    def _stop_requested(self) -> bool:
+        if LIVE_STOP.exists():
+            LIVE_STOP.unlink(missing_ok=True)
+            return True
+        return False
+
+    def _wait_for_new_frame(self) -> None:
+        """scrcpy decodes in the background: wait (up to 0.1 s) for a frame newer than the last one."""
+        if self.cap.name != "scrcpy":
+            return
+        t_wait = time.time()
+        while self.cap.frame_time == self.clock.last_frame and time.time() - t_wait < 0.1:
+            time.sleep(0.003)
+        self.clock.last_frame = self.cap.frame_time
+
+    def step(self) -> _Frame:
+        """Capture, perceive, decide and (maybe) tap once; returns the frame record with its log row."""
+        t0 = time.perf_counter()
+        img = self.cap.grab()
+        t_cap = time.perf_counter()
+        fr = self._perceive(img)
+        t_per = time.perf_counter()
+        self._dismiss_tutorial(fr)
+        self._save_unlabeled(fr)
+        if fr.in_battle and any(c is not None for c in fr.p["hand"]):
+            fr.action, fr.probs, fr.conf, fr.obs_t, fr.mask_t = _infer_action(self.policy, fr.p)
+        t_model = time.perf_counter()
+        fr.tapped, fr.skip, fr.card, n_enemy, deepest = _commit_action(
+            fr.action,
+            fr.p,
+            self.a,
+            self.paused,
+            self.clock.last_action,
+            self.cap,
+            self.cal0,
+            self.tapper,
+            self.still_valid,
+        )
+        if fr.action > 0 and fr.skip is None:
+            self.clock.last_action = time.time()
+        t_end = time.perf_counter()
+        fr.latency_ms = (t_end - t0) * 1000
+        fr.row = _build_log_row(
+            fr.p,
+            fr.action,
+            fr.card,
+            fr.probs,
+            fr.conf,
+            fr.tapped,
+            self.a.dry_run,
+            fr.skip,
+            n_enemy,
+            deepest,
+            fr.in_battle,
+            fr.scr,
+            (t0, t_cap, t_per, t_model, t_end),
+        )
+        if fr.action > 0 and fr.skip is None:
+            print(
+                f"[{fr.p['time']:6.1f}s] {'TAP' if fr.tapped else 'DRY'} {fr.card:>12s} -> tile {fr.row['tile']}  "
+                f"p_play {fr.row['p_play']:.2f} conf {fr.conf:.2f}  {fr.latency_ms:.0f} ms"
+            )
+        return fr
+
+    # ------------------------------------------------------------------ stages
+    def still_valid(self, fresh: np.ndarray, slot: int, card: str) -> str | None:
+        """Why a planned tap is no longer safe on the fresh frame, or None if it still is."""
+        cal = self.cal0.for_image(fresh)
+        if not screen_state(fresh, cal, self.dialog_roi)["hud"]:
+            return "battle no longer on screen"
+        now, _ = self.per.hand.match(cal.hand_crop(fresh, slot))
+        if now is not None and now != card:
+            return f"slot {slot + 1} now holds {now}"
+        return None
+
+    def _perceive(self, img: np.ndarray) -> _Frame:
+        """Read the screen; a battle screen after NEW_MATCH_GAP_S of menus starts a new match."""
+        p = self.per(img)
+        scr = screen_state(img, p["cal"], self.dialog_roi, hsv=p.get("hsv"))
+        in_battle = scr["hud"] and (scr["arena"] or any(c is not None for c in p["hand"]))
+        if scr["arena"] or scr["dialog"] or in_battle:
+            if time.time() - self.clock.last_battle_screen > NEW_MATCH_GAP_S:
+                self.per.reset_clock()
+                p["time"], p["towers"] = 0.0, {k: list(v) for k, v in self.per.towers.items()}
+            self.clock.last_battle_screen = time.time()
+        return _Frame(img=img, p=p, scr=scr, in_battle=in_battle)
+
+    def _dismiss_tutorial(self, fr: _Frame) -> None:
+        c = self.clock
+        if not (fr.scr["dialog"] and self.a.dismiss_tutorial and self.tapper and self.dialog_tap):
+            return
+        if time.time() - c.last_dismiss > DISMISS_INTERVAL_S:
+            self.tapper.tap(*self.dialog_tap)
+            c.last_dismiss = time.time()
+
+    def _save_unlabeled(self, fr: _Frame) -> None:
+        """Keep a few crops of hand cards the matcher did not recognise, for labelling later."""
+        c = self.clock
+        if not fr.in_battle or time.time() - c.last_unlabeled <= UNLABELED_INTERVAL_S or c.n_unlabeled >= MAX_UNLABELED:
+            return
+        for k_slot, c_name in enumerate(fr.p["hand"]):
+            if c_name is None:
+                UNLABELED.mkdir(parents=True, exist_ok=True)
+                cv2.imwrite(str(UNLABELED / f"{int(time.time())}_{k_slot}.png"), fr.p["cal"].hand_crop(fr.img, k_slot))
+                c.n_unlabeled += 1
+        c.last_unlabeled = time.time()
+
+    def _render(self, fr: _Frame) -> np.ndarray:
+        """Annotated frame: perception overlay, intended action, and a PAUSED banner when paused."""
+        now = time.time()
+        c = self.clock
+        c.fps = 0.9 * c.fps + 0.1 / max(1e-3, now - c.last_tick)
+        c.last_tick = now
+        view = draw_perception(fr.img, fr.p, c.fps)
+        shown = fr.action if fr.skip in (None, "min-interval") else 0
+        view = draw_intent(view, fr.p["cal"], shown, fr.probs, fr.card, fr.conf, fr.latency_ms, self.a.dry_run)
+        if self.paused:
+            cv2.putText(view, "PAUSED (p)", (10, view.shape[0] // 2), cv2.FONT_HERSHEY_SIMPLEX, 1.4, (0, 0, 255), 3)
+        return view
+
+    def _push_streams(self, view: np.ndarray, fr: _Frame) -> None:
+        """Feed the dashboard's phone video and placement-map streams at their own rates."""
+        now, c = time.time(), self.clock
+        if now - c.last_stream >= 1 / STREAM_FPS:
+            c.last_stream = now
+            sc = min(1.0, VIEW_MAX_H / view.shape[0])
+            self.streamer.push("phone", cv2.resize(view, None, fx=sc, fy=sc))
+        if now - c.last_map < 1 / MAP_FPS:
+            return
+        c.last_map = now
+        slot = show_slot(fr.action, fr.probs, fr.obs_t is not None)
+        if slot is not None:
+            with torch.no_grad():
+                _, _, ctx = self.policy(fr.obs_t, fr.mask_t)
+                tl = self.policy.tile_logits(ctx, torch.tensor([slot]))
+                self.map_probs = torch.softmax(tl.float() / EVAL_TEMPS["tile_temp"], 1)[0].numpy()
+            self.map_card = fr.p["hand"][slot]
+        elif time.time() - c.last_battle_screen > 5:
+            self.map_probs, self.map_card = None, None
+        chosen = (((fr.action - 1) % TILES) % COLS, ((fr.action - 1) % TILES) // COLS) if fr.action > 0 else None
+        enemies = [(u["x"], u["y"]) for u in fr.p["units"] if u["side"] == "enemy"]
+        self.streamer.push("map", render_map(self.map_probs, chosen, enemies), quality=90)
+
+    def dashboard_state(self, fr: _Frame) -> dict[str, Any]:
+        """The runs/live_state.json payload: the log row plus what the dashboard's live view shows."""
+        mp = self.map_probs
+        best = None if mp is None else int(mp.argmax())
+        return {
+            **fr.row,
+            "mode": "DRY-RUN" if self.a.dry_run else "LIVE",
+            "paused": self.paused,
+            "ckpt": self.a.ckpt,
+            "ckpt_meta": self.meta,
+            "probs": [float(v) for v in fr.probs],
+            "hand_scores": [float(v) for v in fr.p["hand_scores"]],
+            "next_card": fr.p["next_card"],
+            "towers": fr.p["towers"],
+            "tile_card": self.map_card,
+            "tile_probs": None if mp is None else [round(float(v), 4) for v in mp],
+            "tile_max": None if mp is None else float(mp.max()),
+            "tile_best": None if best is None else [best % COLS, best // COLS],
+            "loop_fps": self.clock.fps,
+            "capture": self.cap.name,
+            "unit_source": self.per.unit_source,
+            "stream": f"http://127.0.0.1:{self.streamer.port}" if self.streamer.ok else None,
+            "pid": os.getpid(),
+        }
+
+    def _publish(self, view: np.ndarray, fr: _Frame) -> None:
+        now = time.time()
+        if now - self.clock.last_publish >= 1.0 / self.a.publish_hz:
+            self.clock.last_publish = now
+            publish(view, self.dashboard_state(fr))
+
+    def _window(self, view: np.ndarray) -> bool:
+        """Show the frame and handle keys (q quit, c reset clock, p pause); False means quit."""
+        s = min(1.0, VIEW_MAX_H / view.shape[0])
+        cv2.imshow("cr-agent live (q quit, c clock, p pause)", cv2.resize(view, None, fx=s, fy=s))
+        k = cv2.waitKey(1) & 0xFF
+        if k == ord("c"):
+            self.per.reset_clock()
+            print("battle clock reset")
+        elif k == ord("p"):
+            self.paused = not self.paused
+        return k != ord("q")
+
+    def close(self) -> None:
+        """Release the phone, the stream server and the window, and remove the pid file."""
+        LIVE_PID.unlink(missing_ok=True)
+        for resource in (self.streamer, self.cap, self.tapper):
+            if resource is not None:
+                resource.close()
+        cv2.destroyAllWindows()
+
+
 def main() -> None:  # pragma: no cover - needs a phone streaming frames over scrcpy/adb
     """CLI entry point: run the capture -> perceive -> policy -> tap loop until stopped."""
     a = _build_arg_parser().parse_args()
+    logging.basicConfig(level=logging.INFO, format="[%(name)s] %(message)s")
     print(
         "REMINDER: Training Camp / Friendly Battles only, on a secondary account. Automation can break Supercell's ToS."
     )
-    dev = torch.device("cpu")
-    policy, meta = load_policy(ROOT / a.ckpt, dev)
-    serial = pick_serial(a.serial)
-    cap = open_capture(serial, a.capture)
-    tapper = None if a.dry_run else Tapper(serial)
-    cal0 = Calibration.load()
-    from live.perception import TEMPLATES
-
-    deck = sorted(d.name for d in TEMPLATES.iterdir() if d.is_dir()) if a.deck == "auto" else a.deck.split(",")
-    per = Perceiver(cal0, deck)
-    LIVE_LOG.parent.mkdir(exist_ok=True)
-    paused, last_action_t, fps, last = False, 0.0, 0.0, time.time()
-    last_frame_t, last_pub, last_dismiss = 0.0, 0.0, 0.0
-    last_unl, n_unl, last_on_battle_screen = 0.0, 0, 0.0
-    LIVE_PID.write_text(str(os.getpid()))
-    streamer = Streamer()
-    last_stream, last_map = 0.0, 0.0
-    map_probs, map_card, map_slot = None, None, None
-    streamer.push("map", render_map())
+    session = LiveSession(a)
     try:
-        lcfg = json.loads((ROOT / "config" / "launcher.json").read_text())
-    except Exception:
-        lcfg = {}
-    dialog_roi, dialog_tap = lcfg.get("tutorial_dialog_roi"), lcfg.get("taps", {}).get("tutorial_dialog")
-    LIVE_STOP.unlink(missing_ok=True)
-    print(
-        f"policy {a.ckpt} ({meta}), capture={cap.name}, "
-        f"mode={'DRY-RUN' if a.dry_run else 'LIVE'}; press c at battle start"
-    )
-    with open(LIVE_LOG, "a") as log:
-        try:
-            while True:
-                if LIVE_STOP.exists():
-                    LIVE_STOP.unlink(missing_ok=True)
-                    break
-                if cap.name == "scrcpy":
-                    t_wait = time.time()
-                    while cap.frame_time == last_frame_t and time.time() - t_wait < 0.1:
-                        time.sleep(0.003)
-                    last_frame_t = cap.frame_time
-                t0 = time.perf_counter()
-                img = cap.grab()
-                t_cap = time.perf_counter()
-                p = per(img)
-                cal = p["cal"]
-                t_per = time.perf_counter()
-                action, probs, conf = 0, np.array([1.0, 0, 0, 0, 0]), 0.0
-                scr = screen_state(img, cal, dialog_roi)
-                in_battle = scr["hud"] and (scr["arena"] or any(c is not None for c in p["hand"]))
-                if scr["arena"] or scr["dialog"] or in_battle:
-                    if time.time() - last_on_battle_screen > NEW_MATCH_GAP_S:
-                        per.reset_clock()
-                        p["time"], p["towers"] = 0.0, {k: list(v) for k, v in per.towers.items()}
-                    last_on_battle_screen = time.time()
-                if (
-                    scr["dialog"]
-                    and a.dismiss_tutorial
-                    and tapper
-                    and dialog_tap
-                    and time.time() - last_dismiss > DISMISS_INTERVAL_S
-                ):
-                    tapper.tap(*dialog_tap)
-                    last_dismiss = time.time()
-                if in_battle and time.time() - last_unl > UNLABELED_INTERVAL_S and n_unl < MAX_UNLABELED:
-                    for k_slot, c_name in enumerate(p["hand"]):
-                        if c_name is None:
-                            UNLABELED.mkdir(parents=True, exist_ok=True)
-                            cv2.imwrite(str(UNLABELED / f"{int(time.time())}_{k_slot}.png"), cal.hand_crop(img, k_slot))
-                            n_unl += 1
-                    last_unl = time.time()
-                obs_t = mask_t = None
-                if in_battle and any(c is not None for c in p["hand"]):
-                    action, probs, conf, obs_t, mask_t = _infer_action(policy, p)
-                t_model = time.perf_counter()
-                tapped, skip_reason, card, n_enemy_my_half, deepest_enemy = _commit_action(
-                    action, p, a, paused, last_action_t, cap, cal, cal0, tapper
-                )
-                if action > 0 and skip_reason is None:
-                    last_action_t = time.time()
-                t_end = time.perf_counter()
-                lat = (t_end - t0) * 1000
-                row = _build_log_row(
-                    p,
-                    action,
-                    card,
-                    probs,
-                    conf,
-                    tapped,
-                    a.dry_run,
-                    skip_reason,
-                    n_enemy_my_half,
-                    deepest_enemy,
-                    in_battle,
-                    scr,
-                    (t0, t_cap, t_per, t_model, t_end),
-                )
-                log.write(json.dumps(row) + "\n")
-                log.flush()
-                if action > 0 and skip_reason is None:
-                    print(
-                        f"[{p['time']:6.1f}s] {'TAP' if tapped else 'DRY'} {card:>12s} -> tile {row['tile']}  "
-                        f"p_play {row['p_play']:.2f} conf {conf:.2f}  {lat:.0f} ms"
-                    )
-                now = time.time()
-                fps = 0.9 * fps + 0.1 / max(1e-3, now - last)
-                last = now
-                view = draw_perception(img, p, fps)
-                view = draw_intent(
-                    view, cal, action if skip_reason in (None, "min-interval") else 0, probs, card, conf, lat, a.dry_run
-                )
-                if paused:
-                    cv2.putText(
-                        view, "PAUSED (p)", (10, view.shape[0] // 2), cv2.FONT_HERSHEY_SIMPLEX, 1.4, (0, 0, 255), 3
-                    )
-                if now - last_stream >= 1 / STREAM_FPS:
-                    last_stream = now
-                    sc = min(1.0, VIEW_MAX_H / view.shape[0])
-                    streamer.push("phone", cv2.resize(view, None, fx=sc, fy=sc))
-                if now - last_map >= 1 / MAP_FPS:
-                    last_map = now
-                    show_slot = (
-                        (action - 1) // TILES
-                        if action > 0
-                        else (int(probs[1:].argmax()) if obs_t is not None and float(probs[1:].max()) > 0 else None)
-                    )
-                    if show_slot is not None:
-                        with torch.no_grad():
-                            _, _, ctx = policy(obs_t, mask_t)
-                            tl = policy.tile_logits(ctx, torch.tensor([show_slot]))
-                            map_probs = torch.softmax(tl.float() / EVAL_TEMPS["tile_temp"], 1)[0].numpy()
-                        map_card, map_slot = p["hand"][show_slot], show_slot
-                    elif time.time() - last_on_battle_screen > 5:
-                        map_probs, map_card, map_slot = None, None, None
-                    chosen = (((action - 1) % TILES) % COLS, ((action - 1) % TILES) // COLS) if action > 0 else None
-                    enemies = [(u["x"], u["y"]) for u in p["units"] if u["side"] == "enemy"]
-                    streamer.push("map", render_map(map_probs, chosen, enemies), quality=90)
-                if now - last_pub >= 1.0 / a.publish_hz:
-                    last_pub = now
-                    publish(
-                        view,
-                        {
-                            **row,
-                            "mode": "DRY-RUN" if a.dry_run else "LIVE",
-                            "paused": paused,
-                            "ckpt": a.ckpt,
-                            "ckpt_meta": meta,
-                            "probs": [float(v) for v in probs],
-                            "hand_scores": [float(v) for v in p["hand_scores"]],
-                            "next_card": p["next_card"],
-                            "towers": p["towers"],
-                            "tile_slot": map_slot,
-                            "tile_card": map_card,
-                            "tile_probs": None if map_probs is None else [round(float(v), 4) for v in map_probs],
-                            "tile_max": None if map_probs is None else float(map_probs.max()),
-                            "tile_best": None
-                            if map_probs is None
-                            else [int(map_probs.argmax()) % COLS, int(map_probs.argmax()) // COLS],
-                            "loop_fps": fps,
-                            "capture": cap.name,
-                            "unit_detector": per.units.ok,
-                            "unit_source": per.unit_source,
-                            "stream": f"http://127.0.0.1:{STREAM_PORT}" if streamer.ok else None,
-                            "pid": os.getpid(),
-                        },
-                    )
-                if a.no_window:
-                    continue
-                s = min(1.0, VIEW_MAX_H / view.shape[0])
-                cv2.imshow("cr-agent live (q quit, c clock, p pause)", cv2.resize(view, None, fx=s, fy=s))
-                k = cv2.waitKey(1) & 0xFF
-                if k == ord("q"):
-                    break
-                if k == ord("c"):
-                    per.reset_clock()
-                    print("battle clock reset")
-                if k == ord("p"):
-                    paused = not paused
-        finally:
-            LIVE_PID.unlink(missing_ok=True)
-            cap.close()
-            if tapper:
-                tapper.close()
-            cv2.destroyAllWindows()
+        session.run()
+    finally:
+        session.close()
 
 
 if __name__ == "__main__":
