@@ -45,7 +45,7 @@ def _save_snapshot(img: Frame, p: Perception) -> None:
     d.mkdir(parents=True, exist_ok=True)
     ts = int(time.time())
     cv2.imwrite(str(d / f"{ts}.png"), img)
-    (d / f"{ts}.json").write_text(json.dumps({k: v for k, v in p.items() if k != "cal"}, indent=1))
+    (d / f"{ts}.json").write_text(json.dumps({k: v for k, v in p.items() if k not in ("cal", "hsv")}, indent=1))
     print("saved", d / f"{ts}.png")
 
 

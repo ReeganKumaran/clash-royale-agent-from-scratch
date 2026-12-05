@@ -16,6 +16,7 @@ import argparse
 import json
 import logging
 import os
+import sys
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -492,7 +493,7 @@ class LiveSession:
 def main() -> None:  # pragma: no cover - needs a phone streaming frames over scrcpy/adb
     """CLI entry point: run the capture -> perceive -> policy -> tap loop until stopped."""
     a = _build_arg_parser().parse_args()
-    logging.basicConfig(level=logging.INFO, format="[%(name)s] %(message)s")
+    logging.basicConfig(level=logging.INFO, format="[%(name)s] %(message)s", stream=sys.stdout)
     log.warning(
         "REMINDER: Training Camp / Friendly Battles only, on a secondary account. Automation can break Supercell's ToS."
     )

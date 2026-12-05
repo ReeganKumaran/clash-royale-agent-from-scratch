@@ -26,7 +26,9 @@ coverage:         ## tests with line and branch coverage, fails under the floor
 report:           ## regenerate docs/TEST_RESULTS.md
 	$(PY) scripts/test_report.py
 
-check: lint typecheck coverage   ## everything CI checks
+check: lint typecheck coverage   ## what CI checks, except the dependency audits
+	$(PY) -m agent.model
+	$(PY) scripts/check_repo_size.py
 
 clean:
 	rm -rf .pytest_cache .ruff_cache .mypy_cache .hypothesis htmlcov .coverage coverage.xml

@@ -626,7 +626,7 @@ The shipped run stopped imitation after 5 epochs and used 8 bot epochs and 6 sel
 
 ### Quality gates
 
-Every gate has a threshold and runs automatically. `make check` runs the same set locally.
+Every gate has a threshold and runs automatically. `make check` runs lint, the type check, the tests with the coverage gate, the parameter budget and the size check locally; the dependency audits run in CI only.
 
 | Tool | What it enforces | Threshold | Where it runs |
 |---|---|---|---|
@@ -634,12 +634,12 @@ Every gate has a threshold and runs automatically. `make check` runs the same se
 | `ruff format --check` | One code format, 120 columns, double quotes | 0 files to reformat | CI `lint` job, pre-commit |
 | `mypy --strict` | Static types over `agent/`, `sim/`, `live/`, `dashboard/`; `warn_unreachable` on | 0 errors | CI, pre-commit, `make typecheck` |
 | McCabe (ruff `C90`) | Cyclomatic complexity per function | ≤ 10 | with `ruff check` |
-| pylint rules (ruff `PL`) | Arguments per function ≤ 6 (set in `pyproject.toml`); branch and statement counts at ruff's defaults; no magic values | 0 findings | with `ruff check` |
+| pylint rules (ruff `PL`) | Arguments per function ≤ 6 (set in `pyproject.toml`); branch and statement counts at ruff's defaults; no magic values | 0 findings, with three signatures exempted in place because tests call them positionally | with `ruff check` |
 | `pytest` | Test suite | all pass | CI `test` job, `make test` |
-| `pytest --cov` | Line coverage of the four packages, branch coverage measured | fail under 95% | CI `test` job, `make coverage` |
+| `pytest --cov` | Combined line and branch coverage of the four packages | fail under 95% (currently 98.45%) | CI `test` job, `make coverage` |
 | `python -m agent.model` | Parameter budget | under 10,000,000 | CI `test` job, `tests/test_model.py` |
 | `pip-audit`, `npm audit` | Known vulnerabilities in pinned dependencies | none (npm: none at high or above) | CI `audit` job |
-| `scripts/check_repo_size.py` | Tracked files within the submission limit | ≤ 10,000,000 bytes | pre-commit |
+| `scripts/check_repo_size.py` | Tracked files within the submission limit | ≤ 10,000,000 bytes | CI `lint` job, pre-commit |
 
 Ruff rule families selected in `pyproject.toml`: pycodestyle (`E`, `W`), pyflakes (`F`), isort
 (`I`), bugbear (`B`), pyupgrade (`UP`), simplify (`SIM`), comprehensions (`C4`), bandit (`S`),
@@ -745,7 +745,10 @@ make coverage                               # with line and branch coverage; fai
 Tests that drive the simulator are marked `sim` and are skipped with a reason when `vendor/sim` is
 absent; CI fetches the simulator, so they always run there. Not covered: the scrcpy H.264 decoder
 and the four interactive phone tools (`calibrate`, `capture_templates`, `preview`,
-`latency_probe`), which need a real phone and are excluded in `pyproject.toml`.
+`latency_probe`), which need a real phone and are excluded in `pyproject.toml`, and the scrcpy
+capture class and the two `main()` entry points of `live/device.py` and `live/play.py`, excluded
+in place with `# pragma: no cover`. The coverage gate assumes the simulator is installed; without
+it the 20 simulator tests are skipped and coverage is about 86%.
 
 ## Security
 
@@ -774,7 +777,7 @@ Policy and measures: [`SECURITY.md`](SECURITY.md). Threat model:
   the simulator fetched over https at a fixed commit and installed with `npm ci --ignore-scripts`.
   CodeQL analyses Python, TypeScript and the workflows on every push; checkouts do not persist the
   token, and every workflow has a read-only default permission.
-- `tests/test_security_audit.py` (40 cases) checks these rules on the repository itself: no
+- `tests/test_security_audit.py` (42 cases) checks these rules on the repository itself: no
   `eval`, `exec`, pickle, `shell=True` or unpinned requirement anywhere in the source (walked as a
   syntax tree), one `torch.load` and it passes `weights_only=True`, every action pinned to a
   40-character SHA, no secret patterns in tracked files.
@@ -810,7 +813,7 @@ Details and the WCAG 2.2 mapping: [`docs/ACCESSIBILITY.md`](docs/ACCESSIBILITY.m
 - Chart colours are the Okabe–Ito blue, vermillion and bluish green, with at least 3:1 contrast
   on both Streamlit backgrounds (WCAG 1.4.11): 5.19, 3.87 and 3.42 on white; 3.64, 4.89 and 5.52
   on dark. The pinned light theme uses an accent with 5.19:1 on white (Streamlit's default red is
-  3.30:1). `tests/test_accessibility.py` computes and asserts these ratios.
+  3.30:1). `tests/test_accessibility.py` computes the ratios and asserts the 3:1 and 4.5:1 thresholds.
 - A "Pause live updates" switch stops auto-refresh and the moving video (WCAG 2.2.2), and the
   video is hidden when the system asks for reduced motion.
 - An "About this page and how to read it" section explains the layout, the abbreviations (PPO, KL

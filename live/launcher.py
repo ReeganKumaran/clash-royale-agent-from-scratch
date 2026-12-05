@@ -429,7 +429,7 @@ def main() -> int:
         help="restart a running agent (needed after labelling new card templates)",
     )
     a = ap.parse_args()
-    logging.basicConfig(level=logging.INFO, format="[launcher] %(message)s")
+    logging.basicConfig(level=logging.INFO, format="[launcher] %(message)s", stream=sys.stdout)
     try:
         cfg = load_config()
         serial = pick_serial(a.serial or cfg.get("serial"))

@@ -151,7 +151,7 @@ def _build_arg_parser() -> argparse.ArgumentParser:
 
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
-    """Parse and cross-check the hyper-parameters (defaults are the ones used for the shipped run)."""
+    """Parse and cross-check the hyper-parameters."""
     ap = _build_arg_parser()
     a = ap.parse_args(argv)
     if a.bot_epochs + a.selfplay_epochs < 1:
