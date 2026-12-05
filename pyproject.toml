@@ -90,6 +90,7 @@ filterwarnings = [
 
 [tool.coverage.run]
 source = ["agent", "sim", "live", "dashboard"]
+branch = true
 omit = [
   "live/calibrate.py",         # interactive, phone-only
   "live/capture_templates.py", # interactive, phone-only
