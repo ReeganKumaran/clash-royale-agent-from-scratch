@@ -1,3 +1,5 @@
+"""The real simulator through sim/env.py: shapes, legal-action masks, determinism and worker failures."""
+
 import numpy as np
 import pytest
 
@@ -25,7 +27,8 @@ def env():
 
 def test_shapes_and_wait_always_legal(env):
     obs, mask = env.reset(seeds=[1, 2, 3, 4])
-    assert obs.shape == (4, OBS_DIM) and mask.shape == (4, N_ACTIONS)
+    assert obs.shape == (4, OBS_DIM)
+    assert mask.shape == (4, N_ACTIONS)
     assert mask[:, 0].all()
 
 
@@ -99,7 +102,9 @@ def _rollout(seeds, n_steps=400):
 def test_same_seeds_identical():
     a = _rollout([11, 22, 33])
     b = _rollout([11, 22, 33])
-    assert np.array_equal(a[0], b[0]) and np.array_equal(a[1], b[1]) and a[2] == b[2]
+    assert np.array_equal(a[0], b[0])
+    assert np.array_equal(a[1], b[1])
+    assert a[2] == b[2]
 
 
 def test_different_seeds_differ():
@@ -129,3 +134,31 @@ def test_dead_worker_is_reported_with_its_exit_code():
         w.recv()
     w.close()
     assert w.stderr.closed
+
+
+@pytest.mark.sim
+def test_simulator_bridge_rejects_malformed_commands_without_stack_traces():
+    from sim.env import _Worker
+
+    w = _Worker()
+    try:
+        for msg, needle in [
+            ({"cmd": "step", "actions": [0]}, "init"),
+            ({"cmd": "init", "n": 0}, "n must be"),
+            ({"cmd": "init", "n": 2, "enemy": "remote"}, "enemy must be"),
+            ({"cmd": "init", "n": 2, "player_deck": ["knight"]}, "player_deck"),
+        ]:
+            w.send(msg)
+            with pytest.raises(RuntimeError, match=needle) as e:
+                w.recv()
+            assert "at " not in str(e.value)
+            assert ".ts:" not in str(e.value)
+        w.send({"cmd": "init", "n": 2})
+        w.recv()
+        w.send({"cmd": "reset", "seeds": [1, 2]})
+        w.recv()
+        w.send({"cmd": "step", "actions": [0, 99999]})
+        with pytest.raises(RuntimeError, match=r"actions\[1\]"):
+            w.recv()
+    finally:
+        w.close()

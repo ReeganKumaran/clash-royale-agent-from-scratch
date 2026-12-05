@@ -1,9 +1,14 @@
-"""Dashboard: data shaping, rendering without errors, and accessibility basics."""
+"""The Streamlit dashboard rendered headlessly: evidence shown, live view, phone controls and text alternatives."""
 
 from __future__ import annotations
 
 import json
+import os
 import re
+import shutil
+import subprocess
+import sys
+import time
 from pathlib import Path
 
 import numpy as np
@@ -18,59 +23,6 @@ APP = str(Path(__file__).resolve().parent.parent / "dashboard" / "app.py")
 @pytest.fixture(scope="module")
 def app() -> AppTest:
     return AppTest.from_file(APP, default_timeout=60).run()
-
-
-def test_read_jsonl_skips_partial_and_malformed_lines(tmp_path):
-    p = tmp_path / "m.jsonl"
-    p.write_text('{"a": 1}\nnot json\n[1, 2]\n{"a": 2}\n{"a": 3')  # last line is half-written
-    assert data.read_jsonl(p) == [{"a": 1}, {"a": 2}]
-    assert data.read_jsonl(tmp_path / "missing.jsonl") == []
-
-
-def test_read_json_tolerates_missing_and_invalid(tmp_path):
-    bad = tmp_path / "x.json"
-    bad.write_text("{oops")
-    assert data.read_json(bad) is None
-    assert data.read_json(tmp_path / "nope.json") is None
-
-
-def test_training_frame_and_summary_from_shipped_metrics():
-    df = data.training_frame(data.read_jsonl(data.METRICS))
-    assert len(df) >= 2 and df["step"].tolist() == list(range(len(df)))
-    s = data.training_summary(df)
-    assert s["start_win"] == 0.0  # epoch 0 is the untrained network
-    assert s["best_win"] >= s["latest_win"] and s["epochs"] == len(df)
-    assert data.training_frame([]).empty and data.training_summary(data.training_frame([])) == {}
-
-
-def test_heatmap_frame_validates_shape_and_shares():
-    grid = np.zeros((32, 18), dtype=int)
-    grid[25, 4] = 3
-    grid[5, 9] = 1
-    hm = data.heatmap_frame(grid)
-    assert len(hm) == 576 and hm["share"].sum() == pytest.approx(1.0)
-    assert data.heatmap_halves(hm) == {"enemy_half": 0.25, "my_half": 0.75}
-    assert data.heatmap_halves(data.heatmap_frame(np.zeros((32, 18)))) == {"enemy_half": 0.0, "my_half": 0.0}
-    with pytest.raises(ValueError):
-        data.heatmap_frame(np.zeros((18, 32)))
-
-
-def test_final_results_table_matches_evaluation_file():
-    res = data.final_results()
-    shipped = json.loads(data.EVAL_FINAL.read_text())["results"]
-    row = res[res["Opponent"] == data.OPPONENT_LABEL["random"]].iloc[0]
-    assert row["Final model"] == shipped["random"]["win_rate"]
-    assert row["Final model"] > row["Untrained (epoch 0)"]
-
-
-def test_decision_text_and_latency_helpers():
-    names = {"knight": "Knight"}
-    assert data.decision_text({"action": 0}, names) == "Wait"
-    assert data.decision_text({"action": 5, "card": "knight", "tile": [3, 20]}, names) == "Play Knight at tile (3, 20)"
-    live = [{"latency_ms": {"total": 40, "capture": 10, "perceive": 20, "model": 2, "act": 8}, "action": 0}] * 3
-    df = data.latency_frame([*live, {"no_latency": True}])
-    assert len(df) == 3 and df["total_ms"].median() == 40
-    assert data.stage_latency(df).iloc[0]["perceive"] == 20
 
 
 def test_dashboard_renders_without_exceptions(app):
@@ -98,7 +50,8 @@ def test_reference_values_are_not_coloured_as_changes(app):
 
 def test_accessibility_single_h1_and_ordered_headings(app):
     assert len(app.title) == 1  # exactly one page-level heading
-    assert len(app.header) >= 3 and len(app.subheader) >= 1
+    assert len(app.header) >= 3
+    assert len(app.subheader) >= 1
 
 
 def test_accessibility_every_chart_has_a_text_alternative(app):
@@ -185,26 +138,11 @@ def test_live_view_renders_from_play_loop_output(tmp_path, monkeypatch, stream, 
     at = AppTest.from_file(APP, default_timeout=60).run()
     assert not at.exception
     text = " ".join(m.value for m in at.markdown)
-    assert "Model decision:" in text and "Knight" in text
+    assert "Model decision:" in text
+    assert "Knight" in text
     assert "evil.example.com" not in text  # untrusted stream hosts never reach the page
     labels = {m.label: m.value for m in at.metric}
     assert labels["Median latency"] == "42 ms"
-
-
-@pytest.mark.parametrize(
-    ("env", "expected"),
-    [
-        ({}, False),
-        ({"CR_DASHBOARD_CONTROLS": ""}, False),
-        ({"CR_DASHBOARD_CONTROLS": "0"}, False),
-        ({"CR_DASHBOARD_CONTROLS": "no"}, False),
-        ({"CR_DASHBOARD_CONTROLS": "1"}, True),
-        ({"CR_DASHBOARD_CONTROLS": " TRUE "}, True),
-        ({"CR_DASHBOARD_CONTROLS": "on"}, True),
-    ],
-)
-def test_phone_controls_are_opt_in(env, expected):
-    assert data.controls_enabled(env) is expected
 
 
 def test_public_dashboard_is_read_only(monkeypatch):
@@ -221,3 +159,88 @@ def test_phone_controls_render_when_enabled(monkeypatch):
     at = AppTest.from_file(APP, default_timeout=60).run()
     assert not at.exception
     assert {b.label for b in at.button} >= {"Start match", "Stop agent"}
+
+
+def test_start_match_is_refused_while_a_launcher_runs(tmp_path, monkeypatch):
+    pidfile = tmp_path / "launcher.pid"
+    pidfile.write_text(str(os.getpid()))  # this test process: certainly alive
+    monkeypatch.setattr(data, "LAUNCHER_PID", pidfile)
+    monkeypatch.setenv(data.CONTROLS_ENV, "1")
+
+    def no_spawn(*a, **k):
+        raise AssertionError("a second launcher must not be started")
+
+    monkeypatch.setattr(subprocess, "Popen", no_spawn)
+    at = AppTest.from_file(APP, default_timeout=60).run()
+    next(b for b in at.button if b.label == "Start match").click().run()
+    assert not at.exception
+    assert data.launcher_running()
+
+
+def test_live_updates_can_be_paused():
+    at = AppTest.from_file(APP, default_timeout=60).run()
+    toggle = next(t for t in at.toggle if t.label == "Pause live updates")
+    toggle.set_value(True).run()
+    assert not at.exception
+    assert at.toggle[0].value is True
+
+
+@pytest.fixture
+def controls(tmp_path, monkeypatch):
+    """Phone controls switched on, with every file they touch redirected to tmp_path and no real launcher."""
+    spawned = []
+
+    class Proc:
+        pid = os.getpid()  # alive, so the lock the dashboard writes for it counts as held
+
+    monkeypatch.setenv(data.CONTROLS_ENV, "1")
+    for name in ("LAUNCHER_PID", "AGENT_PID", "LIVE_STOP", "LAUNCH_STATUS"):
+        monkeypatch.setattr(data, name, tmp_path / getattr(data, name).name)
+    monkeypatch.setattr(subprocess, "Popen", lambda cmd, **kw: spawned.append(cmd) or Proc())
+    logs = Path(APP).parent.parent / "logs"
+    existed = logs.exists()
+    yield spawned
+    if not existed:
+        shutil.rmtree(logs, ignore_errors=True)
+
+
+def click(at: AppTest, label: str) -> AppTest:
+    return next(b for b in at.button if b.label == label).click().run()
+
+
+def test_start_match_starts_one_launcher_and_a_second_click_is_refused(controls):
+    at = click(AppTest.from_file(APP, default_timeout=60).run(), "Start match")
+    assert not at.exception
+    assert controls == [[sys.executable, "-u", "-m", "live.launcher"]]  # nothing from the page reaches the command
+    assert data.LAUNCHER_PID.read_text() == str(os.getpid())
+    assert [t.value for t in at.toast] == ["Starting a training match on the phone"]
+    at = click(at, "Start match")
+    assert len(controls) == 1
+    assert [t.value for t in at.toast] == ["A match or the agent is already running"]
+
+
+@pytest.mark.parametrize(("state", "element"), [("error", "error"), ("in_battle", "success"), ("menu", "info")])
+def test_stop_button_and_launcher_status_line(controls, state, element):
+    data.LAUNCH_STATUS.write_text(json.dumps({"ts": time.time(), "state": state, "msg": "Training Camp <locked>"}))
+    at = AppTest.from_file(APP, default_timeout=60).run()
+    assert any("Start match: Training Camp <locked>" in e.value for e in getattr(at, element))
+    assert not data.LIVE_STOP.exists()
+    at = click(at, "Stop agent")
+    assert not at.exception
+    assert data.LIVE_STOP.exists()
+    assert controls == []
+
+
+def test_partial_evaluation_file_shows_its_table_without_the_missing_headline_numbers(tmp_path, monkeypatch):
+    idle = {"win_rate": 1.0, "wins": 4, "games": 4, "wilson95": [0.51, 1.0]}
+    (tmp_path / "eval.json").write_text(json.dumps({"results": {"idle": idle}}))
+    monkeypatch.setattr(data, "EVAL_FINAL", tmp_path / "eval.json")
+    for name in ("EVAL_INIT", "TEST_FINAL", "LATENCY"):
+        monkeypatch.setattr(data, name, tmp_path / "missing.json")
+    at = AppTest.from_file(APP, default_timeout=60).run()
+    assert not at.exception
+    labels = {m.label for m in at.metric}
+    assert not {"vs random bot", "vs scripted bot"} & labels
+    assert not any(label.startswith("Model inference") for label in labels)
+    assert not any("fresh test seeds" in h.value for h in at.subheader)
+    assert at.dataframe[0].value["Wins"].tolist() == ["4/4"]

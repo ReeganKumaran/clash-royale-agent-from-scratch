@@ -68,7 +68,8 @@ def test_wilson_interval_known_values():
     lo, hi = wilson(996, 1000)
     assert (round(lo, 4), round(hi, 4)) == (0.9898, 0.9984)  # matches runs/eval_baselines.json
     lo, hi = wilson(520, 1000)
-    assert lo < 0.52 < hi and hi - lo < 0.07
+    assert lo < 0.52 < hi
+    assert hi - lo < 0.07
     assert wilson(0, 0) == (0.0, 0.0)
 
 
@@ -81,7 +82,7 @@ def test_summarize_results():
     ]
     s = summarize_results(games)
     assert s == {"win_rate": 0.5, "loss_rate": 0.25, "draw_rate": 0.25, "crowns_for": 1.5, "crowns_against": 0.75}
-    with pytest.raises(ValueError):
+    with pytest.raises(ValueError, match="no finished games"):
         summarize_results([])
 
 
@@ -99,3 +100,11 @@ def test_random_masked_actions_only_picks_legal_moves():
     acts = random_masked_actions(mask, rng)
     assert mask[np.arange(50), acts].all()
     assert (random_masked_actions(mask, rng, p_wait=1.0) == 0).all()
+
+
+def test_ppo_loss_is_finite_for_a_single_sample():
+    from agent.train_ppo import clipped_policy_loss
+
+    loss, clipfrac = clipped_policy_loss(torch.zeros(1), torch.zeros(1), torch.tensor([0.7]), clip=0.1)
+    assert torch.isfinite(loss)
+    assert clipfrac == 0.0

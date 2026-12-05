@@ -8,7 +8,7 @@ import tomllib
 import pytest
 import torch
 
-import agent.common as common
+from agent import common
 from agent.common import CheckpointError, load_checkpoint, load_policy, resolve_checkpoint_path, save_ckpt
 from agent.model import Policy
 from dashboard.data import safe_stream_url
@@ -20,13 +20,6 @@ class _Exploit:
 
     def __reduce__(self):
         return (exec, ("import pathlib; pathlib.Path('PWNED').write_text('x')",))
-
-
-@pytest.fixture
-def repo(tmp_path, monkeypatch):
-    """Point the checkpoint loader's repository root at a temporary directory."""
-    monkeypatch.setattr(common, "ROOT", tmp_path)
-    return tmp_path
 
 
 def test_shipped_checkpoints_load_with_weights_only():
@@ -112,5 +105,5 @@ def test_dashboard_listens_on_localhost_only():
 
 @pytest.mark.parametrize("args", [(4, 0, 0), (0, 18, 0), (0, 0, 32), (-1, 0, 0)])
 def test_encode_action_rejects_out_of_range(args):
-    with pytest.raises(ValueError):
+    with pytest.raises(ValueError, match="action out of range"):
         encode_action(*args)

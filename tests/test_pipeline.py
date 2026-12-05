@@ -14,8 +14,7 @@ from pathlib import Path
 import pytest
 import torch
 
-import agent.common as common
-from agent import eval_baselines, train_bc, train_ppo
+from agent import common, eval_baselines, train_bc, train_ppo
 from agent.common import evaluate, load_policy
 from agent.model import Policy
 from sim import bench_random, bench_teacher
@@ -44,7 +43,8 @@ def test_evaluate_reports_rates_and_heatmap():
     torch.manual_seed(0)
     r = evaluate(Policy().eval(), n_games=4, workers=2)
     assert r["win_rate"] + r["loss_rate"] + r["draw_rate"] == pytest.approx(1.0)
-    assert len(r["heatmap"]) == 32 and len(r["heatmap"][0]) == 18
+    assert len(r["heatmap"]) == 32
+    assert len(r["heatmap"][0]) == 18
     assert r["cards_per_game"] > 0
 
 
@@ -60,17 +60,28 @@ def test_imitation_training_runs_from_random_init(sandbox, monkeypatch):
     train_bc.main()
     rows = metrics(sandbox)
     assert [r["epoch"] for r in rows] == [0, 1]  # epoch 0 is the untrained network
-    assert rows[1]["loss"] is not None and rows[1]["val_gate_acc"] > 0
+    assert rows[1]["loss"] is not None
+    assert rows[1]["val_gate_acc"] > 0
     assert (sandbox / "checkpoints" / "bc" / "final.pt").exists()
     assert (sandbox / "data" / "bc_4.npz").exists()
+
+
+def test_a_single_teacher_game_keeps_every_step_at_weight_one(tmp_path):
+    data = train_bc.generate(games=1, keep_wait=1.0, envs=2, workers=1, out=tmp_path / "data" / "one.npz")
+    assert (tmp_path / "data" / "one.npz").exists()
+    assert len({len(v) for v in data.values()}) == 1
+    assert (data["w"] == 1.0).all()  # nothing was subsampled, so nothing is re-weighted
+    assert (data["act"] > 0).any()
+    assert (data["act"] == 0).any()
 
 
 def test_ppo_and_selfplay_run_from_a_bc_checkpoint(sandbox, monkeypatch):
     bc = sandbox / "checkpoints" / "bc" / "final.pt"
     bc.parent.mkdir(parents=True)
     shutil.copy(REPO / "checkpoints" / "bc" / "final.pt", bc)
-    args = "--bot-epochs 1 --selfplay-epochs 1 --iters-per-epoch 1 --envs 4 --workers 2 --horizon 4"
-    args += " --minibatch 8 --ppo-epochs 1 --eval-games 4 --value-warmup-iters 0 --device cpu"
+    # Two iterations per epoch with one warm-up iteration: the first update trains the value head only.
+    args = "--bot-epochs 1 --selfplay-epochs 1 --iters-per-epoch 2 --envs 4 --workers 2 --horizon 4"
+    args += " --minibatch 8 --ppo-epochs 1 --eval-games 4 --value-warmup-iters 1 --device cpu"
     monkeypatch.setattr(sys, "argv", ["train_ppo", "--bc", "checkpoints/bc/final.pt", *args.split()])
     train_ppo.main()
     rows = metrics(sandbox)
@@ -102,4 +113,5 @@ def test_benchmark_scripts_run(monkeypatch, capsys):
     monkeypatch.setattr(bench_teacher, "WORKERS", 2)
     bench_teacher.main()
     out = capsys.readouterr().out
-    assert "random policy vs bot" in out and "mirrored-bot teacher" in out
+    assert "random policy vs bot" in out
+    assert "mirrored-bot teacher" in out
