@@ -14,6 +14,7 @@ build/
 
 # Node (tsx for the simulator server)
 node_modules/
+.benchmarks/
 
 # Third-party simulator, fetched by scripts/setup_sim.sh (not redistributed)
 vendor/
@@ -27,13 +28,11 @@ checkpoints/bc/*
 checkpoints/ppo/*
 !checkpoints/ppo/final.pt
 models/
-yolov8n.pt
 
 # Local data, logs and live-play artefacts
 data/
 logs/
 !training_evidence/logs/
-runs/yolo/
 runs/live.jsonl
 runs/preview/
 runs/live_frame*
@@ -51,7 +50,6 @@ tmp/
 # Secrets
 .env
 .env.*
-!.env.example
 *.keystore
 
 # OS / editor

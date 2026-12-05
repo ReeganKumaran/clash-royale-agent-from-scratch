@@ -20,7 +20,16 @@ import numpy as np
 import torch
 import torch.nn.functional as F
 
-from agent.common import CKPT, ROOT, evaluate, log_metrics, save_ckpt
+from agent.common import (
+    ROOT,
+    evaluate,
+    log_metrics,
+    positive_float,
+    positive_int,
+    run_dir,
+    run_name,
+    save_ckpt,
+)
 from agent.model import COLS, N_ACTIONS, TILES, Policy, device, param_count
 from sim.env import CREnv
 
@@ -41,6 +50,8 @@ def generate(games: int, keep_wait: float, envs: int, workers: int, out: Path) -
     obs_l, mask_l, act_l, w_l = [], [], [], []
     done_games, t0 = 0, time.time()
     for deck, g in (("default", games // 2), ("random", games - games // 2)):
+        if g == 0:  # e.g. --games 1: every game uses the random deck
+            continue
         n = min(envs, g)
         with CREnv(n, workers, enemy_deck=deck, teacher=True) as env:
             obs, mask = env.reset(seeds=[(1 if deck == "default" else 2) * DECK_SEED_BASE + i for i in range(n)])
@@ -65,7 +76,10 @@ def generate(games: int, keep_wait: float, envs: int, workers: int, out: Path) -
     }
     out.parent.mkdir(exist_ok=True)
     np.savez(out, **data)
-    print(f"dataset: {len(data['act']):,} samples ({(data['act'] > 0).sum():,} plays) from {done_games} games -> {out}")
+    shown = out.relative_to(ROOT) if out.is_relative_to(ROOT) else out.name  # never log a home-directory path
+    print(
+        f"dataset: {len(data['act']):,} samples ({(data['act'] > 0).sum():,} plays) from {done_games} games -> {shown}"
+    )
     return data
 
 
@@ -97,46 +111,124 @@ def bc_loss(
     return loss_gate + loss_tile, loss_gate.item(), loss_tile.item(), stats
 
 
-def main() -> None:
-    """Generate (or load) teacher data, then train a randomly initialised Policy by imitation."""
-    ap = argparse.ArgumentParser()
-    ap.add_argument("--games", type=int, default=20000)
-    ap.add_argument("--keep-wait", type=float, default=0.1)
-    ap.add_argument("--epochs", type=int, default=8)
-    ap.add_argument("--batch", type=int, default=1024)
-    ap.add_argument("--lr", type=float, default=3e-4)
-    ap.add_argument("--envs", type=int, default=200)
-    ap.add_argument("--workers", type=int, default=8)
-    ap.add_argument("--eval-games", type=int, default=200)
-    ap.add_argument("--regen", action="store_true")
-    ap.add_argument("--run", default="bc")
-    a = ap.parse_args()
+Batch = tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]
 
-    torch.manual_seed(0)
+
+def _keep_wait(value: str) -> float:
+    """argparse type for --keep-wait: in (0, 1], because kept wait steps are re-weighted by 1/keep_wait."""
+    x = positive_float(value)
+    if x > 1:
+        raise argparse.ArgumentTypeError(f"must be in (0, 1], got {value}")
+    return x
+
+
+def _build_arg_parser() -> argparse.ArgumentParser:
+    """CLI options; numeric options are validated by their argparse types."""
+    ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    ap.add_argument("--games", type=positive_int, default=20000)
+    ap.add_argument("--keep-wait", type=_keep_wait, default=0.1)
+    ap.add_argument("--epochs", type=positive_int, default=8)
+    ap.add_argument("--batch", type=positive_int, default=1024)
+    ap.add_argument("--lr", type=positive_float, default=3e-4)
+    ap.add_argument("--envs", type=positive_int, default=200)
+    ap.add_argument("--workers", type=positive_int, default=8)
+    ap.add_argument("--eval-games", type=positive_int, default=200)
+    ap.add_argument("--regen", action="store_true")
+    ap.add_argument("--run", type=run_name, default="bc")
+    return ap
+
+
+def load_or_generate(a: argparse.Namespace) -> dict[str, np.ndarray]:
+    """Teacher data from data/bc_<games>.npz, generating it first if missing (or with --regen)."""
     path = DATA / f"bc_{a.games}.npz"
     if path.exists() and not a.regen:
-        d = np.load(path)
-        data = {k: d[k] for k in d.files}
+        with np.load(path) as d:
+            data = {k: d[k] for k in d.files}
         print(f"loaded {path}: {len(data['act']):,} samples")
-    else:
-        print(f"generating BC data from {a.games} teacher games…")
-        data = generate(a.games, a.keep_wait, a.envs, a.workers, path)
+        return data
+    print(f"generating BC data from {a.games} teacher games…")
+    return generate(a.games, a.keep_wait, a.envs, a.workers, path)
 
-    dev = device()
-    n = len(data["act"])
+
+def split_indices(n: int) -> tuple[np.ndarray, np.ndarray]:
+    """Fixed (seed 0) validation / training split: 5% for validation, at most MAX_VAL_SAMPLES."""
     perm = np.random.default_rng(0).permutation(n)
     n_val = min(MAX_VAL_SAMPLES, n // 20)
-    val_idx, tr_idx = perm[:n_val], perm[n_val:]
+    return perm[:n_val], perm[n_val:]
 
-    def batch(idx: np.ndarray) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
-        obs = torch.from_numpy(data["obs"][idx].astype(np.float32)).to(dev)
-        mask = torch.from_numpy(np.unpackbits(data["mask"][idx], axis=1, count=N_ACTIONS).astype(bool)).to(dev)
-        return obs, mask, torch.from_numpy(data["act"][idx]).to(dev), torch.from_numpy(data["w"][idx]).to(dev)
+
+def make_batch(data: dict[str, np.ndarray], idx: np.ndarray, dev: torch.device) -> Batch:
+    """Tensors (obs, legal mask, teacher action, weight) for the samples at `idx`."""
+    obs = torch.from_numpy(data["obs"][idx].astype(np.float32)).to(dev)
+    mask = torch.from_numpy(np.unpackbits(data["mask"][idx], axis=1, count=N_ACTIONS).astype(bool)).to(dev)
+    return obs, mask, torch.from_numpy(data["act"][idx]).to(dev), torch.from_numpy(data["w"][idx]).to(dev)
+
+
+def train_epoch(
+    policy: Policy,
+    opt: torch.optim.Optimizer,
+    sched: torch.optim.lr_scheduler.LRScheduler,
+    batches: list[np.ndarray],
+    data: dict[str, np.ndarray],
+    dev: torch.device,
+) -> dict[str, float]:
+    """One pass over `batches` (index arrays); returns mean total, gate and tile losses."""
+    policy.train()
+    tot = gl = tl = 0.0
+    for idx in batches:
+        loss, lg_, lt_, _ = bc_loss(policy, *make_batch(data, idx, dev))
+        opt.zero_grad(set_to_none=True)
+        loss.backward()
+        torch.nn.utils.clip_grad_norm_(policy.parameters(), GRAD_CLIP_NORM)
+        opt.step()
+        sched.step()
+        tot += loss.item()
+        gl += lg_
+        tl += lt_
+    n = max(1, len(batches))
+    return {"loss": tot / n, "loss_gate": gl / n, "loss_tile": tl / n}
+
+
+@torch.no_grad()
+def validate(policy: Policy, data: dict[str, np.ndarray], val_idx: np.ndarray, dev: torch.device) -> dict[str, float]:
+    """Validation loss and gate / exact-tile / within-one-tile accuracy on the held-out split."""
+    policy.eval()
+    if len(val_idx) == 0:  # tiny datasets have no validation split
+        nan = float("nan")
+        return {"val_loss": nan, "val_gate_acc": nan, "val_tile_acc": nan, "val_tile_within1": nan}
+    vs = [
+        bc_loss(policy, *make_batch(data, np.sort(val_idx[i : i + VAL_BATCH]), dev))
+        for i in range(0, len(val_idx), VAL_BATCH)
+    ]
+    stats = {k: float(np.mean([v[3][k] for v in vs if k in v[3]])) for k in ("gate_acc", "tile_acc", "tile_within1")}
+    return {"val_loss": float(np.mean([v[0].item() for v in vs])), **{f"val_{k}": v for k, v in stats.items()}}
+
+
+def _print_epoch(row: dict) -> None:
+    print(
+        f"epoch {row['epoch']}: loss {row['loss']:.3f} (gate {row['loss_gate']:.3f} tile {row['loss_tile']:.3f}) "
+        f"val {row['val_loss']:.3f} gate_acc {row['val_gate_acc']:.3f} tile_acc {row['val_tile_acc']:.3f} "
+        f"within1 {row['val_tile_within1']:.3f} | win {row['win_rate']:.1%} draw {row['draw_rate']:.1%} "
+        f"cards/game {row['cards_per_game']:.1f} | {row['train_sec']:.0f}s",
+        flush=True,
+    )
+
+
+def main() -> None:
+    """Generate (or load) teacher data, then train a randomly initialised Policy by imitation."""
+    a = _build_arg_parser().parse_args()
+    out_dir = run_dir(a.run)
+    torch.manual_seed(0)  # the random init every result is measured from
+    data = load_or_generate(a)
+    dev = device()
+    val_idx, tr_idx = split_indices(len(data["act"]))
 
     policy = Policy().to(dev)
     print(f"Policy params: {param_count(policy):,} (random init), device={dev}")
     opt = torch.optim.AdamW(policy.parameters(), lr=a.lr, weight_decay=0.01)
     steps_per_epoch = len(tr_idx) // a.batch
+    if steps_per_epoch < 1:
+        raise SystemExit(f"only {len(tr_idx)} training samples: fewer than one --batch of {a.batch}")
     sched = torch.optim.lr_scheduler.OneCycleLR(opt, a.lr, total_steps=a.epochs * steps_per_epoch, pct_start=0.05)
 
     ev = evaluate(policy, a.eval_games, workers=a.workers)
@@ -145,56 +237,20 @@ def main() -> None:
 
     rng = np.random.default_rng(1)
     for ep in range(1, a.epochs + 1):
-        policy.train()
         t0 = time.time()
         order = rng.permutation(tr_idx)
-        tot = gl = tl = 0.0
-        for s in range(steps_per_epoch):
-            idx = np.sort(order[s * a.batch : (s + 1) * a.batch])
-            loss, lg_, lt_, _ = bc_loss(policy, *batch(idx))
-            opt.zero_grad(set_to_none=True)
-            loss.backward()
-            torch.nn.utils.clip_grad_norm_(policy.parameters(), GRAD_CLIP_NORM)
-            opt.step()
-            sched.step()
-            tot += loss.item()
-            gl += lg_
-            tl += lt_
-        policy.eval()
-        with torch.no_grad():
-            vs = [bc_loss(policy, *batch(np.sort(val_idx[i : i + VAL_BATCH]))) for i in range(0, n_val, VAL_BATCH)]
-        val_loss = float(np.mean([v[0].item() for v in vs]))
-        vstats = {
-            k: float(np.mean([v[3][k] for v in vs if k in v[3]])) for k in ("gate_acc", "tile_acc", "tile_within1")
-        }
+        batches = [np.sort(order[s * a.batch : (s + 1) * a.batch]) for s in range(steps_per_epoch)]
+        losses = train_epoch(policy, opt, sched, batches, data, dev)
+        val = validate(policy, data, val_idx, dev)
         train_time = time.time() - t0
-        ckpt = CKPT / a.run / f"epoch{ep:02d}.pt"
+        ckpt = out_dir / f"epoch{ep:02d}.pt"
         save_ckpt(policy, ckpt, {"phase": "bc", "epoch": ep})
         ev = evaluate(policy, a.eval_games, workers=a.workers)
-        row = {
-            "run": a.run,
-            "phase": "bc",
-            "epoch": ep,
-            "loss": tot / steps_per_epoch,
-            "loss_gate": gl / steps_per_epoch,
-            "loss_tile": tl / steps_per_epoch,
-            "val_loss": val_loss,
-            **{f"val_{k}": v for k, v in vstats.items()},
-            "train_sec": train_time,
-            "ckpt": str(ckpt.relative_to(ROOT)),
-            **ev,
-        }
+        row = {"run": a.run, "phase": "bc", "epoch": ep, **losses, **val, "train_sec": train_time}
+        row |= {"ckpt": str(ckpt.relative_to(ROOT)), **ev}
         log_metrics(row)
-        print(
-            f"epoch {ep}: loss {row['loss']:.3f} (gate {row['loss_gate']:.3f} tile {row['loss_tile']:.3f}) "
-            f"val {val_loss:.3f} "
-            f"gate_acc {vstats['gate_acc']:.3f} tile_acc {vstats['tile_acc']:.3f} "
-            f"within1 {vstats['tile_within1']:.3f} | "
-            f"win {ev['win_rate']:.1%} draw {ev['draw_rate']:.1%} cards/game {ev['cards_per_game']:.1f} "
-            f"| {train_time:.0f}s",
-            flush=True,
-        )
-    save_ckpt(policy, CKPT / a.run / "final.pt", {"phase": "bc", "epoch": a.epochs})
+        _print_epoch(row)
+    save_ckpt(policy, out_dir / "final.pt", {"phase": "bc", "epoch": a.epochs})
 
 
 if __name__ == "__main__":

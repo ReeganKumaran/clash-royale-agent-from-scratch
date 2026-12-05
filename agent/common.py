@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import argparse
 import json
 import math
+import re
 import time
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -20,18 +22,105 @@ ROOT = Path(__file__).resolve().parent.parent
 RUNS = ROOT / "runs"
 CKPT = ROOT / "checkpoints"
 METRICS = RUNS / "metrics.jsonl"
-EVAL_SEED0 = 10_000_000  # evaluation seeds start here; training seeds are all below it
+# Game seeds. Training only ever uses seeds from 20M up (PPO) and 50M up (imitation teacher games),
+# so both ranges below are untouched by training. Per-epoch evaluation (and the shipped
+# eval_baselines*.json) uses the validation range; the test range is used once, for a final check.
+EVAL_SEED0 = 10_000_000  # validation seeds
+TEST_SEED0 = 5_000_000  # test seeds: never used in training or in per-epoch evaluation
 
 # Evaluation decoding: near-greedy play/wait (temperature 0.1); card and tile choice sharpened too.
 EVAL_TEMPS = {"wait_temp": 0.1, "card_temp": 0.3, "tile_temp": 0.3}
 
-# Architecture keys a checkpoint may set; anything else in a checkpoint's config is rejected.
-ALLOWED_CONFIG_KEYS = frozenset({"d", "layers", "heads", "ff", "dropout"})
+# Architecture keys a checkpoint may set, with inclusive bounds; anything else is rejected.
+CONFIG_INT_BOUNDS = {"d": (8, 1024), "layers": (1, 12), "heads": (1, 16), "ff": (8, 8192)}
+ALLOWED_CONFIG_KEYS = frozenset({*CONFIG_INT_BOUNDS, "dropout"})
 CHECKPOINT_SUFFIX = ".pt"
+MAX_CHECKPOINT_BYTES = 64 * 1024 * 1024  # shipped checkpoints are 3.4 MB; refuse anything absurd
+
+
+RUN_NAME_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,63}")  # checkpoint folder names: no dots or slashes
 
 
 class CheckpointError(ValueError):
     """Raised for a checkpoint that is missing, outside the repo, or malformed."""
+
+
+# --------------------------------------------------------------------------- CLI argument types
+def run_name(value: str) -> str:
+    """argparse type for --run: a plain folder name, so checkpoints cannot be written outside checkpoints/."""
+    if not RUN_NAME_RE.fullmatch(value):
+        raise argparse.ArgumentTypeError(f"run name must match {RUN_NAME_RE.pattern} (letters, digits, - and _)")
+    return value
+
+
+def positive_int(value: str) -> int:
+    """argparse type: an integer >= 1."""
+    try:
+        n = int(value)
+    except ValueError as e:
+        raise argparse.ArgumentTypeError(f"expected an integer, got {value!r}") from e
+    if n < 1:
+        raise argparse.ArgumentTypeError(f"must be >= 1, got {n}")
+    return n
+
+
+def non_negative_int(value: str) -> int:
+    """argparse type: an integer >= 0."""
+    try:
+        n = int(value)
+    except ValueError as e:
+        raise argparse.ArgumentTypeError(f"expected an integer, got {value!r}") from e
+    if n < 0:
+        raise argparse.ArgumentTypeError(f"must be >= 0, got {n}")
+    return n
+
+
+def non_negative_float(value: str) -> float:
+    """argparse type: a finite number >= 0."""
+    try:
+        x = float(value)
+    except ValueError as e:
+        raise argparse.ArgumentTypeError(f"expected a number, got {value!r}") from e
+    if not math.isfinite(x) or x < 0:
+        raise argparse.ArgumentTypeError(f"must be a finite number >= 0, got {value}")
+    return x
+
+
+def positive_float(value: str) -> float:
+    """argparse type: a finite number > 0."""
+    try:
+        x = float(value)
+    except ValueError as e:
+        raise argparse.ArgumentTypeError(f"expected a number, got {value!r}") from e
+    if not math.isfinite(x) or x <= 0:
+        raise argparse.ArgumentTypeError(f"must be a finite number > 0, got {value}")
+    return x
+
+
+def fraction(value: str) -> float:
+    """argparse type: a finite number in [0, 1]."""
+    try:
+        x = float(value)
+    except ValueError as e:
+        raise argparse.ArgumentTypeError(f"expected a number, got {value!r}") from e
+    if not 0.0 <= x <= 1.0:  # also false for NaN
+        raise argparse.ArgumentTypeError(f"must be in [0, 1], got {value}")
+    return x
+
+
+def json_out_name(value: str) -> str:
+    """argparse type for result files: a plain *.json file name (they are always written under runs/)."""
+    if Path(value).name != value or not value.endswith(".json") or value.startswith("."):
+        raise argparse.ArgumentTypeError("must be a plain .json file name; results are always written under runs/")
+    return value
+
+
+def run_dir(run: str) -> Path:
+    """checkpoints/<run>, refusing names that would resolve outside checkpoints/."""
+    path = CKPT / run_name(run)
+    if not path.resolve().is_relative_to(CKPT.resolve()):  # e.g. checkpoints/<run> is a symlink elsewhere
+        raise CheckpointError(f"run directory escapes {CKPT}: {run}")
+    return path
 
 
 def log_metrics(row: dict[str, Any]) -> None:
@@ -62,20 +151,60 @@ def resolve_checkpoint_path(path: str | Path, root: Path | None = None) -> Path:
     return p
 
 
+def validate_config(config: object, name: str = "checkpoint") -> dict[str, Any]:
+    """Check an architecture config before it reaches the model constructor; raise CheckpointError.
+
+    Keys must come from the allow-list, integers must be real ints inside CONFIG_INT_BOUNDS,
+    `d` must divide evenly into `heads`, dropout must be a finite number in [0, 1), and the model
+    it describes must stay under the 10M-parameter budget. The parameter count is taken on
+    PyTorch's "meta" device, so an oversized config is refused without allocating any memory.
+    """
+    from agent.model import DEFAULT_CONFIG, PARAM_LIMIT, Policy, param_count
+
+    if not isinstance(config, dict):
+        raise CheckpointError(f"{name}: config must be a dict, got {type(config).__name__}")
+    unknown = sorted(str(k) for k in set(config) - ALLOWED_CONFIG_KEYS)
+    if unknown:
+        raise CheckpointError(f"{name}: unexpected config keys {unknown}")
+    for key, (lo, hi) in CONFIG_INT_BOUNDS.items():
+        if key not in config:
+            continue
+        value = config[key]
+        if isinstance(value, bool) or not isinstance(value, int) or not lo <= value <= hi:
+            raise CheckpointError(f"{name}: config[{key!r}] must be an int in [{lo}, {hi}], got {value!r}")
+    if "dropout" in config:
+        dropout = config["dropout"]
+        if isinstance(dropout, bool) or not isinstance(dropout, (int, float)) or not 0 <= dropout < 1:
+            raise CheckpointError(f"{name}: config['dropout'] must be a number in [0, 1), got {dropout!r}")
+    d, heads = config.get("d", DEFAULT_CONFIG["d"]), config.get("heads", DEFAULT_CONFIG["heads"])
+    if d % heads:
+        raise CheckpointError(f"{name}: config 'd' ({d}) must be divisible by 'heads' ({heads})")
+    with torch.device("meta"):
+        n_params = param_count(Policy(**config))
+    if n_params >= PARAM_LIMIT:
+        raise CheckpointError(f"{name}: config describes {n_params:,} parameters (limit {PARAM_LIMIT:,})")
+    return dict(config)
+
+
 def load_checkpoint(path: str | Path) -> dict[str, Any]:
     """Load a checkpoint safely.
 
     `weights_only=True` makes torch refuse anything but tensors and plain containers, so a
-    tampered .pt file cannot run code on load (pickle deserialization). The config is also
-    checked against an allow-list before it is passed to the model constructor.
+    tampered .pt file cannot run code on load (pickle deserialization). Oversized files are refused
+    before loading, the state dict must map names to tensors, and the config is validated
+    (validate_config) before it is passed to the model constructor.
     """
     p = resolve_checkpoint_path(path)
+    if p.stat().st_size > MAX_CHECKPOINT_BYTES:
+        raise CheckpointError(f"{p.name}: {p.stat().st_size:,} bytes is over the {MAX_CHECKPOINT_BYTES:,}-byte limit")
     ck = torch.load(p, map_location="cpu", weights_only=True)
-    if not isinstance(ck, dict) or "model" not in ck:
+    if not isinstance(ck, dict) or not isinstance(ck.get("model"), dict):
         raise CheckpointError(f"{p.name}: expected a dict with a 'model' state dict")
-    config = ck.get("config", {})
-    if not isinstance(config, dict) or not set(config) <= ALLOWED_CONFIG_KEYS:
-        raise CheckpointError(f"{p.name}: unexpected config keys {sorted(set(config) - ALLOWED_CONFIG_KEYS)}")
+    if not all(isinstance(k, str) and isinstance(v, torch.Tensor) for k, v in ck["model"].items()):
+        raise CheckpointError(f"{p.name}: 'model' must map parameter names to tensors")
+    if not isinstance(ck.get("meta", {}), dict):
+        raise CheckpointError(f"{p.name}: 'meta' must be a dict")
+    ck["config"] = validate_config(ck.get("config", {}), p.name)
     return ck
 
 
@@ -86,7 +215,10 @@ def load_policy(path: str | Path, dev: torch.device | None = None) -> tuple[Poli
     dev = dev or device()
     ck = load_checkpoint(path)
     p = Policy(**ck.get("config", {}))
-    p.load_state_dict(ck["model"])
+    try:
+        p.load_state_dict(ck["model"])
+    except RuntimeError as e:  # missing / unexpected / wrongly shaped tensors
+        raise CheckpointError(f"{Path(path).name}: weights do not match the model ({str(e).splitlines()[0]})") from e
     return p.to(dev).eval(), ck.get("meta", {})
 
 

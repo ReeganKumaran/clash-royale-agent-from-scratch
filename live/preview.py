@@ -31,8 +31,6 @@ def main():
     per = Perceiver(Calibration.load(), a.deck.split(","))
     if not per.hand.templates:
         print("note: no hand templates yet (run live.capture_templates)")
-    if not per.units.ok:
-        print("note: no unit detector yet (run live.train_yolo); units will be empty")
     cap = None if a.image else open_capture(pick_serial(a.serial), a.capture)
     fps, last = 0.0, time.time()
     while True:

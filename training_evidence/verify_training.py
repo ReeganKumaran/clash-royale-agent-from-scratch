@@ -14,14 +14,13 @@ from __future__ import annotations
 
 import hashlib
 import json
-import os
 import sys
 import time
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
-os.chdir(ROOT)
-sys.path.insert(0, str(ROOT))
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
 
 import numpy as np  # noqa: E402
 import torch  # noqa: E402
@@ -32,10 +31,9 @@ from sim.env import CREnv, random_masked_actions  # noqa: E402
 
 GAMES, WORKERS = 100, 4
 BC, PPO = "checkpoints/bc/final.pt", "checkpoints/ppo/final.pt"
-T0 = time.time()
 
 
-def sha256(path):
+def sha256(path: Path) -> str:
     h = hashlib.sha256()
     with open(path, "rb") as f:
         for block in iter(lambda: f.read(1 << 20), b""):
@@ -43,16 +41,18 @@ def sha256(path):
     return h.hexdigest()
 
 
-def state(path):
+def state(path: Path) -> dict[str, torch.Tensor]:
     """Model state dict of a checkpoint, loaded with the repo's safe (weights-only) loader."""
     return load_checkpoint(path)["model"]
 
 
-def flat(sd, keys):
+def flat(sd: dict[str, torch.Tensor], keys: list[str]) -> torch.Tensor:
+    """All tensors of a state dict, in `keys` order, as one flat float vector."""
     return torch.cat([sd[k].flatten().float() for k in keys])
 
 
-def quick_eval(label, policy):
+def quick_eval(label: str, policy: Policy) -> None:
+    """Play GAMES games against the built-in bot and print one summary line."""
     t = time.time()
     r = evaluate(policy, n_games=GAMES, workers=WORKERS)
     wins = round(r["win_rate"] * GAMES)
@@ -64,73 +64,102 @@ def quick_eval(label, policy):
     )
 
 
-print("=== 1. The model, freshly built by our code (agent/model.py) ===")
-dev = device()
-print(f"torch {torch.__version__}, device {dev}")
-print(f"Policy() parameters: {param_count(Policy()):,}")
+def section_model(dev: torch.device) -> None:
+    print("=== 1. The model, freshly built by our code (agent/model.py) ===")
+    print(f"torch {torch.__version__}, device {dev}")
+    print(f"Policy() parameters: {param_count(Policy()):,}")
 
-print("\n=== 2. File hashes of the shipped checkpoints (SHA-256) ===")
-manifest = json.loads((ROOT / "training_evidence/manifest.json").read_text())
-known = {e["path"]: e["sha256"] for e in manifest["checkpoints"]}
-for p in (BC, PPO):
-    h = sha256(ROOT / p)
-    print(f"{p}\n  {h}   matches manifest.json: {h == known.get(p)}")
 
-print("\n=== 3. Where the checkpoints come from (weights only, no games) ===")
-bc, ppo = state(ROOT / BC), state(ROOT / PPO)
-keys = sorted(bc)
-print(f"tensors {len(keys)}, parameters in {BC}: {sum(v.numel() for v in bc.values()):,}")
-for final, epoch, ref in (("bc/final.pt", "bc/epoch04.pt", bc), ("ppo/final.pt", "ppo/epoch14.pt", ppo)):
-    f = ROOT / "checkpoints" / epoch
-    if f.exists():
-        e = state(f)
-        print(f"{final} weights identical to {epoch}:".ljust(50), all(torch.equal(ref[k], e[k]) for k in keys))
-    else:  # per-epoch checkpoints are not committed (size); their training-run hashes are in manifest.json
-        print(f"{final} vs {epoch}: skipped ({epoch} is not shipped in the repo)")
-print("L2 distance from bc/final.pt to a fresh random Policy built with torch.manual_seed(s):")
-for s in range(4):
-    torch.manual_seed(s)
-    init = Policy().state_dict()
-    d = torch.norm(flat(bc, keys) - flat(init, keys)).item()
-    note = "   <- seed 0 is the seed agent/train_bc.py sets before building the model" if s == 0 else ""
-    print(f"  seed {s}: {d:7.2f}{note}")
-    if s == 0:
-        vh = [k for k in keys if k.startswith("value_head.")]
-        same_vh = all(torch.equal(bc[k], init[k]) for k in vh)
-        n_vh = sum(bc[k].numel() for k in vh)
-        changed = sum(int((bc[k] != init[k]).sum()) for k in keys)
-        total = sum(bc[k].numel() for k in keys)
-print(f"value head ({n_vh:,} parameters, not trained by imitation) bit-identical to the seed-0 random init: {same_vh}")
-print(f"parameters that differ between the seed-0 random init and bc/final.pt: {changed:,} of {total:,}")
-print(f"L2 distance bc/final.pt -> ppo/final.pt: {torch.norm(flat(ppo, keys) - flat(bc, keys)).item():.3f}")
+def section_hashes() -> None:
+    print("\n=== 2. File hashes of the shipped checkpoints (SHA-256) ===")
+    manifest = json.loads((ROOT / "training_evidence/manifest.json").read_text())
+    known = {e["path"]: e["sha256"] for e in manifest["checkpoints"]}
+    for p in (BC, PPO):
+        h = sha256(ROOT / p)
+        print(f"{p}\n  {h}   matches manifest.json: {h == known.get(p)}")
 
-print(f"\n=== 4. QUICK checks: {GAMES} games each vs the simulator's built-in bot, same deck, {WORKERS} workers ===")
-print("(small sample, roughly +/-10 points; policy sampling is random, so repeat runs differ by a few games)")
-seed = int(time.time()) % 100000
-torch.manual_seed(seed)
-quick_eval(f"fresh random-init Policy (seed {seed})", Policy().to(dev))
-quick_eval("after imitation  (bc/final.pt)", load_policy(ROOT / BC, dev)[0])
-quick_eval("after PPO        (ppo/final.pt)", load_policy(ROOT / PPO, dev)[0])
 
-t = time.time()
-rng = np.random.default_rng(0)
-results = [None] * GAMES
-with CREnv(GAMES, WORKERS) as env:
-    obs, mask = env.reset(seeds=[EVAL_SEED0 + i for i in range(GAMES)])
-    while any(r is None for r in results):
-        obs, mask, _, done, infos = env.step(random_masked_actions(mask, rng))
-        for i in np.flatnonzero(done):
-            if results[i] is None:
-                results[i] = infos[i]
-w = sum(r["winner"] == "player" for r in results)
-print(
-    f"  {'no model: uniformly random legal moves':<38} {w:>3} wins / {GAMES}  = {w / GAMES:.0%}   "
-    f"({time.time() - t:.0f}s)"
-)
+def section_provenance() -> None:
+    """How the checkpoints relate to each other and to a random start (weights only, no games)."""
+    print("\n=== 3. Where the checkpoints come from (weights only, no games) ===")
+    bc, ppo = state(ROOT / BC), state(ROOT / PPO)
+    keys = sorted(bc)
+    print(f"tensors {len(keys)}, parameters in {BC}: {sum(v.numel() for v in bc.values()):,}")
+    for final, epoch, ref in (("bc/final.pt", "bc/epoch04.pt", bc), ("ppo/final.pt", "ppo/epoch14.pt", ppo)):
+        f = ROOT / "checkpoints" / epoch
+        if f.exists():
+            e = state(f)
+            print(f"{final} weights identical to {epoch}:".ljust(50), all(torch.equal(ref[k], e[k]) for k in keys))
+        else:  # per-epoch checkpoints are not committed (size); their training-run hashes are in manifest.json
+            print(f"{final} vs {epoch}: skipped ({epoch} is not shipped in the repo)")
+    print("L2 distance from bc/final.pt to a fresh random Policy built with torch.manual_seed(s):")
+    for s in range(4):
+        torch.manual_seed(s)
+        init = Policy().state_dict()
+        d = torch.norm(flat(bc, keys) - flat(init, keys)).item()
+        note = "   <- seed 0 is the seed agent/train_bc.py sets before building the model" if s == 0 else ""
+        print(f"  seed {s}: {d:7.2f}{note}")
+        if s == 0:
+            init0 = init
+    vh = [k for k in keys if k.startswith("value_head.")]
+    same_vh = all(torch.equal(bc[k], init0[k]) for k in vh)
+    n_vh = sum(bc[k].numel() for k in vh)
+    changed = sum(int((bc[k] != init0[k]).sum()) for k in keys)
+    total = sum(bc[k].numel() for k in keys)
+    print(f"value head ({n_vh:,} parameters, not trained by imitation) bit-identical to the seed-0 init: {same_vh}")
+    print(f"parameters that differ between the seed-0 random init and bc/final.pt: {changed:,} of {total:,}")
+    print(f"L2 distance bc/final.pt -> ppo/final.pt: {torch.norm(flat(ppo, keys) - flat(bc, keys)).item():.3f}")
 
-print("\n=== 5. The real result: 1,000 games per number (runs/final_eval.json, logs/final_eval.log) ===")
-fe = json.loads((ROOT / "runs/final_eval.json").read_text())
-for k in ("bc_epoch4|default", "ppo_final|default", "bc_epoch4|random", "ppo_final|random"):
-    who, deck = k.split("|")
-    print(f"  {who:<10} bot deck = {deck:<8} {fe[k]:.1%}")
-print(f"\ndone in {time.time() - T0:.0f}s")
+
+def random_moves_win_rate() -> int:
+    """Wins of uniformly random legal moves against the built-in bot over GAMES held-out games."""
+    rng = np.random.default_rng(0)
+    results: list[dict | None] = [None] * GAMES
+    with CREnv(GAMES, WORKERS) as env:
+        _, mask = env.reset(seeds=[EVAL_SEED0 + i for i in range(GAMES)])
+        while any(r is None for r in results):
+            _, mask, _, done, infos = env.step(random_masked_actions(mask, rng))
+            for i in np.flatnonzero(done):
+                if results[i] is None:
+                    results[i] = infos[i]
+    return sum(r["winner"] == "player" for r in results)
+
+
+def section_quick_games(dev: torch.device) -> None:
+    print(
+        f"\n=== 4. QUICK checks: {GAMES} games each vs the simulator's built-in bot, same deck, {WORKERS} workers ==="
+    )
+    print("(small sample, roughly +/-10 points; policy sampling is random, so repeat runs differ by a few games)")
+    seed = int(time.time()) % 100000
+    torch.manual_seed(seed)
+    quick_eval(f"fresh random-init Policy (seed {seed})", Policy().to(dev))
+    quick_eval("after imitation  (bc/final.pt)", load_policy(ROOT / BC, dev)[0])
+    quick_eval("after PPO        (ppo/final.pt)", load_policy(ROOT / PPO, dev)[0])
+    t = time.time()
+    w = random_moves_win_rate()
+    label = "no model: uniformly random legal moves"
+    print(f"  {label:<38} {w:>3} wins / {GAMES}  = {w / GAMES:.0%}   ({time.time() - t:.0f}s)")
+
+
+def section_headline() -> None:
+    print("\n=== 5. The real result: 1,000 games per number (runs/final_eval.json, logs/final_eval.log) ===")
+    fe = json.loads((ROOT / "runs/final_eval.json").read_text())
+    for k in ("bc_epoch4|default", "ppo_final|default", "bc_epoch4|random", "ppo_final|random"):
+        who, deck = k.split("|")
+        print(f"  {who:<10} bot deck = {deck:<8} {fe[k]:.1%}")
+
+
+def main() -> None:
+    """Run every check in order and print the results (nothing is written)."""
+    t0 = time.time()
+    dev = device()
+    section_model(dev)
+    section_hashes()
+    section_provenance()
+    section_quick_games(dev)
+    section_headline()
+    print(f"\ndone in {time.time() - t0:.0f}s")
+
+
+if __name__ == "__main__":
+    main()

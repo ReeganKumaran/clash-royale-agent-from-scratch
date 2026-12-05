@@ -13,13 +13,12 @@ import argparse
 import json
 import platform
 import time
-from pathlib import Path
 from typing import Any
 
 import numpy as np
 import torch
 
-from agent.common import EVAL_TEMPS, RUNS, load_policy
+from agent.common import EVAL_TEMPS, RUNS, json_out_name, load_policy, positive_int
 from agent.model import N_ACTIONS, OBS_DIM
 
 WARMUP_DECISIONS = 50
@@ -27,8 +26,12 @@ WARMUP_DECISIONS = 50
 
 def main(ckpt: str = "checkpoints/ppo/final.pt", n: int = 1000, out: str = "latency.json") -> dict[str, Any]:
     """Time `n` single decisions on one CPU thread, write runs/<out> and return the report."""
-    if Path(out).name != out or not out.endswith(".json"):
-        raise ValueError("out must be a plain .json file name; results are always written under runs/")
+    try:
+        json_out_name(out)
+    except argparse.ArgumentTypeError as e:
+        raise ValueError(f"out {e}") from e
+    if n < 1:
+        raise ValueError(f"n must be >= 1, got {n}")
     torch.set_num_threads(1)
     policy, _ = load_policy(ckpt, dev=torch.device("cpu"))
     obs = torch.zeros(1, OBS_DIM)
@@ -70,8 +73,8 @@ def cli() -> None:
     """Command-line entry point."""
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("--ckpt", default="checkpoints/ppo/final.pt")
-    ap.add_argument("--n", type=int, default=1000, help="decisions to time")
-    ap.add_argument("--out", default="latency.json", help="file name under runs/")
+    ap.add_argument("--n", type=positive_int, default=1000, help="decisions to time")
+    ap.add_argument("--out", type=json_out_name, default="latency.json", help="file name under runs/")
     a = ap.parse_args()
     try:
         main(a.ckpt, a.n, a.out)

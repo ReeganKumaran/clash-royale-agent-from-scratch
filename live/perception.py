@@ -2,16 +2,16 @@
 
   elixir : purple pixels along the calibrated bar -> 0..10
   hand   : template match of the 4 slot crops against templates/hand/<card_id>/*.png
-  units  : YOLOv8n detector (models/units.pt, trained by live/train_yolo.py) -> tiles + side
+  units  : enemy troops from their crimson level badges (positions only, see detect_badges)
   towers : rough HP from the width of the coloured health bar above each tower
 
-The YOLO detector is a perception model (pixels -> boxes). It makes no gameplay decisions;
-the policy is trained from random init in the simulator.
+Everything here is hand-written image processing: no learned detector and no model weights are
+loaded, so perception cannot deserialise untrusted files. The policy is trained from random init
+in the simulator.
 """
 
 from __future__ import annotations
 
-import re
 import time
 from pathlib import Path
 
@@ -19,11 +19,10 @@ import cv2
 import numpy as np
 
 from live.calibrate import COLS, ROWS, Calibration
-from live.obs_builder import CARD_IDS, TOWER_POS, DeckTracker
+from live.obs_builder import TOWER_POS, DeckTracker
 
 ROOT = Path(__file__).resolve().parent.parent
 TEMPLATES = ROOT / "templates" / "hand"
-UNIT_MODEL = ROOT / "models" / "units.pt"
 TPL_SIZE = (64, 80)
 
 N_HAND_SLOTS = 4
@@ -35,21 +34,26 @@ RIVER_ROW = 16.75
 # ROOF_GONE_HOLD_S seconds (a single bad frame, e.g. a spell effect, must not kill it).
 ROOF_GONE_FRAC = {"my": 0.05, "enemy": 0.02}
 ROOF_GONE_HOLD_S = 1.5
-# Badge fallback: cap on reported enemy troops, and the "bunched" test that decides whether a
-# badge is reported as a spell-worthy troop (see Perceiver.__call__).
+# Enemy troops come from their level badges: cap on reported troops, and the "bunched" test that
+# decides whether a badge is reported as a spell-worthy troop (see Perceiver.__call__).
 MAX_BADGE_UNITS = 40
 BUNCH_RADIUS_TILES = 2.5
 BUNCH_MIN_NEIGHBOURS = 4
 
 
 # ------------------------------------------------------------------ elixir
-def read_elixir(img: np.ndarray, cal: Calibration, n: int = 200) -> float:
+def to_hsv(img: np.ndarray) -> np.ndarray:
+    """HSV copy of a BGR frame; Perceiver converts each frame once and shares it."""
+    return cv2.cvtColor(img, cv2.COLOR_BGR2HSV)
+
+
+def read_elixir(img: np.ndarray, cal: Calibration, n: int = 200, hsv: np.ndarray | None = None) -> float:
     """Fraction of the bar (from the left) that is elixir-purple, x10."""
     (x0, y0), (x1, y1) = cal.elixir
     xs = np.linspace(x0, x1, n).astype(int).clip(0, img.shape[1] - 1)
     ys = np.linspace(y0, y1, n).astype(int).clip(0, img.shape[0] - 1)
     # sample a 3-px tall strip for robustness against the segment dividers
-    hsv = cv2.cvtColor(img, cv2.COLOR_BGR2HSV)
+    hsv = to_hsv(img) if hsv is None else hsv
     filled = np.zeros(n, dtype=bool)
     for dy in (-2, 0, 2):
         px = hsv[(ys + dy).clip(0, img.shape[0] - 1), xs]
@@ -73,7 +77,9 @@ class HandMatcher:
             for d in sorted(TEMPLATES.iterdir()):
                 if d.is_dir() and (deck is None or d.name in deck):
                     for f in sorted(d.glob("*.png")):
-                        self.templates.append((d.name, self._prep(cv2.imread(str(f)))))
+                        img = cv2.imread(str(f))
+                        if img is not None:  # skip unreadable or corrupt template files
+                            self.templates.append((d.name, self._prep(img)))
 
     @staticmethod
     def _prep(crop):
@@ -91,103 +97,6 @@ class HandMatcher:
             if s > score:
                 best, score = name, s
         return (best, score) if score >= self.threshold else (None, score)
-
-
-# ------------------------------------------------------------------ units
-def norm_name(s: str) -> str:
-    """Lower-case kebab form of a class name ("Mini P.E.K.K.A" -> "mini-p-e-k-k-a")."""
-    return re.sub(r"[^a-z0-9]+", "-", s.lower()).strip("-")
-
-
-ALIASES = {
-    "minipekka": "mini-pekka",
-    "mini-p-e-k-k-a": "mini-pekka",
-    "babydragon": "baby-dragon",
-    "hogrider": "hog-rider",
-    "skeletonarmy": "skeleton-army",
-    "p-e-k-k-a": "pekka",
-    "megaknight": "mega-knight",
-    "royalgiant": "royal-giant",
-    "electrowizard": "electro-wizard",
-    "e-wiz": "electro-wizard",
-    "icewizard": "ice-wizard",
-    "magicarcher": "magic-archer",
-    "elixircollector": "elixir-collector",
-    "elixir-pump": "elixir-collector",
-    "musk": "musketeer",
-    "valk": "valkyrie",
-}
-SIDE_WORDS = {"my": ("ally", "friendly", "blue", "own", "player", "my"), "enemy": ("enemy", "opponent", "red", "opp")}
-
-
-def class_to_card(name: str) -> tuple[str | None, str | None]:
-    """Map a detector class name to (card_id | 'tower-*' | None, side | None)."""
-    n = norm_name(name)
-    side = None
-    for sd, words in SIDE_WORDS.items():
-        for w in words:
-            if n.startswith(w + "-") or n.endswith("-" + w):
-                side = sd
-                n = re.sub(rf"(^{w}-|-{w}$)", "", n)
-    if "tower" in n:
-        return ("tower-king" if "king" in n else "tower-princess"), side
-    n = ALIASES.get(n.replace("-", ""), ALIASES.get(n, n))
-    return (n if n in CARD_IDS else None), side
-
-
-def bar_side(img: np.ndarray, box) -> str:
-    """Guess side from the health bar colour just above a box: blue = mine, red = enemy."""
-    x0, y0, x1, y1 = map(int, box)
-    h = max(4, (y1 - y0) // 4)
-    roi = img[max(0, y0 - h) : y0 + h // 2, max(0, x0) : x1]
-    if roi.size == 0:
-        return "enemy"
-    hsv = cv2.cvtColor(roi, cv2.COLOR_BGR2HSV)
-    hh, s, v = hsv[..., 0], hsv[..., 1], hsv[..., 2]
-    strong = (s > 120) & (v > 120)
-    blue = (strong & (hh >= 95) & (hh <= 125)).sum()
-    red = (strong & ((hh <= 8) | (hh >= 170))).sum()
-    return "my" if blue > red else "enemy"
-
-
-class UnitDetector:
-    """Optional YOLO unit detector; a no-op (``ok`` False) when models/units.pt is absent."""
-
-    def __init__(self, path: str | Path = UNIT_MODEL, conf: float = 0.35):
-        self.ok = Path(path).exists()
-        self.conf = conf
-        if self.ok:
-            from ultralytics import YOLO
-
-            self.model = YOLO(str(path))
-            self.names = self.model.names
-
-    def detect(self, img: np.ndarray, cal: Calibration) -> tuple[list[dict], list[dict]]:
-        """Detect (units, towers) as dicts with card, side, tile x/y, hp, conf and pixel box."""
-        if not self.ok:
-            return [], []
-        res = self.model.predict(img, conf=self.conf, imgsz=640, verbose=False)[0]
-        units, towers = [], []
-        boxes = res.boxes
-        # All three are per-box columns of the same result, so their lengths always match.
-        for box, c, cf in zip(boxes.xyxy.cpu().numpy(), boxes.cls.cpu().numpy(), boxes.conf.cpu().numpy(), strict=True):
-            card, side = class_to_card(self.names[int(c)])
-            if card is None:
-                continue
-            side = side or bar_side(img, box)
-            bx, by = (box[0] + box[2]) / 2, box[3] - (box[3] - box[1]) * 0.15  # near the feet
-            tx, ty = cal.px_to_tile(bx, by)
-            d = {
-                "card": card,
-                "side": side,
-                "x": float(np.clip(tx, 0, COLS)),
-                "y": float(np.clip(ty, 0, ROWS)),
-                "hp": 1.0,
-                "conf": float(cf),
-                "box": box.tolist(),
-            }
-            (towers if card.startswith("tower") else units).append(d)
-        return units, towers
 
 
 # ------------------------------------------------------------------ towers
@@ -245,15 +154,14 @@ class Perceiver:
 
     Stateful across frames: it tracks the deck cycle and remembers destroyed towers."""
 
-    def __init__(self, cal: Calibration, deck, unit_model: str | Path = UNIT_MODEL):
+    def __init__(self, cal: Calibration, deck: list[str]):
         self.cal = cal
         self.deck = list(deck)
         self.hand = HandMatcher(self.deck)
-        self.units = UnitDetector(unit_model)
         self.tracker = DeckTracker(self.deck)
         self.towers = {"my": [1.0, 1.0, 1.0], "enemy": [1.0, 1.0, 1.0]}
         self.gone_since = {"my": [None, None], "enemy": [None, None]}
-        self.unit_source = "detector" if self.units.ok else "badges"
+        self.unit_source = "badges"
         self.t_start = time.time()
 
     def reset_clock(self) -> None:
@@ -265,59 +173,19 @@ class Perceiver:
 
     def __call__(self, img: np.ndarray) -> dict:
         """Perceive one frame; the result also carries the resolution-matched calibration as "cal"."""
-        cal = (
-            self.cal
-            if tuple(self.cal.size) == (img.shape[1], img.shape[0])
-            else self.cal.scaled_to(img.shape[1], img.shape[0])
-        )
+        cal = self.cal.for_image(img)
         t0 = time.perf_counter()
-        elixir = read_elixir(img, cal)
-        hand, scores = [], []
-        for s in range(N_HAND_SLOTS):
-            c, sc = self.hand.match(cal.hand_crop(img, s))
-            hand.append(c)
-            scores.append(sc)
+        hsv = to_hsv(img)  # one colour conversion per frame, shared by every check below
+        elixir = read_elixir(img, cal, hsv=hsv)
+        matches = [self.hand.match(cal.hand_crop(img, s)) for s in range(N_HAND_SLOTS)]
+        hand, scores = [m[0] for m in matches], [m[1] for m in matches]
         nxt = self.tracker.update(hand)
-        units, towers_det = self.units.detect(img, cal)
         # Only trust arena readings while the battle HUD is on screen: result banners, menus and
         # tutorial dialogs otherwise produce junk tower values and phantom troops.
-        hud = screen_state(img, cal)["hud"]
-        if hud and not self.units.ok:
-            # no trained detector: enemy troops from their crimson level badges (positions only)
-            units = [dict(u, label="enemy troop") for u in detect_badges(img, cal) if u["side"] == "enemy"]
-            units = units[:MAX_BADGE_UNITS]
-            # The badge gives a position but not the troop type. Reported as Knights, any 3-4 troops
-            # look worth a Fireball and the policy burns ~30% of its elixir on spells against cheap
-            # goblins. So: report a cheap ground troop, unless 5+ are bunched within 2.5 tiles, where
-            # a spell really is a good trade.
-            if units:
-                pts = np.array([(u["x"], u["y"]) for u in units])
-                for u in units:
-                    close = int((np.hypot(pts[:, 0] - u["x"], pts[:, 1] - u["y"]) <= BUNCH_RADIUS_TILES).sum()) - 1
-                    u["card"] = "knight" if close >= BUNCH_MIN_NEIGHBOURS else "skeletons"
+        hud = screen_state(img, cal, hsv=hsv)["hud"]
+        units = enemy_units(img, cal, hsv) if hud else []
         if hud:
-            now = time.time()
-            for side in ("my", "enemy"):
-                for k in range(3):
-                    if self.towers[side][k] <= 0:
-                        continue  # a destroyed tower stays destroyed for the rest of the match
-                    hp = tower_bar_hp(img, cal, side, k)
-                    if hp is not None:
-                        self.towers[side][k] = hp
-                    if k < 2:  # princess tower gone? its roof colour disappears (must hold for a while)
-                        if tower_roof(img, cal, side, k) < ROOF_GONE_FRAC[side]:
-                            self.gone_since[side][k] = self.gone_since[side][k] or now
-                            if now - self.gone_since[side][k] > ROOF_GONE_HOLD_S:
-                                self.towers[side][k] = 0.0
-                        else:
-                            self.gone_since[side][k] = None
-        # A detector that sees towers can also tell us which ones are gone.
-        if towers_det:
-            for side in ("my", "enemy"):
-                for k, (tx, ty) in enumerate(TOWER_POS[side]):
-                    seen = any(np.hypot(d["x"] - tx, d["y"] - ty) < 2.5 for d in towers_det)
-                    if not seen and self.towers[side][k] < 0.25:
-                        self.towers[side][k] = 0.0
+            self._update_towers(img, cal)
         return {
             "elixir": elixir,
             "hand": hand,
@@ -328,7 +196,49 @@ class Perceiver:
             "units": units,
             "perceive_ms": (time.perf_counter() - t0) * 1000,
             "cal": cal,
+            "hsv": hsv,
         }
+
+    def _update_towers(self, img: np.ndarray, cal: Calibration) -> None:
+        """Tower HP from the health bars; a princess tower is gone once its roof colour stays missing."""
+        now = time.time()
+        for side in ("my", "enemy"):
+            for k in range(3):
+                if self.towers[side][k] <= 0:
+                    continue  # a destroyed tower stays destroyed for the rest of the match
+                hp = tower_bar_hp(img, cal, side, k)
+                if hp is not None:
+                    self.towers[side][k] = hp
+                if k < 2:
+                    self._check_princess_roof(img, cal, side, k, now)
+
+    def _check_princess_roof(self, img: np.ndarray, cal: Calibration, side: str, k: int, now: float) -> None:
+        """Mark princess tower k destroyed if its roof colour has been missing for ROOF_GONE_HOLD_S."""
+        if tower_roof(img, cal, side, k) >= ROOF_GONE_FRAC[side]:
+            self.gone_since[side][k] = None
+            return
+        self.gone_since[side][k] = self.gone_since[side][k] or now
+        if now - self.gone_since[side][k] > ROOF_GONE_HOLD_S:
+            self.towers[side][k] = 0.0
+
+
+def enemy_units(img: np.ndarray, cal: Calibration, hsv: np.ndarray | None = None) -> list[dict]:
+    """Enemy troops from their crimson level badges (positions only, at most MAX_BADGE_UNITS).
+
+    The badge gives a position but not the troop type. Reported as Knights, any 3-4 troops look worth
+    a Fireball and the policy burns ~30% of its elixir on spells against cheap goblins. So each is
+    reported as a cheap ground troop, unless 5+ are bunched within 2.5 tiles, where a spell really is
+    a good trade.
+    """
+    units = [dict(u, label="enemy troop") for u in detect_badges(img, cal, hsv) if u["side"] == "enemy"]
+    units = units[:MAX_BADGE_UNITS]
+    if not units:
+        return units
+    pts = np.array([(u["x"], u["y"]) for u in units])
+    for u in units:
+        close = int((np.hypot(pts[:, 0] - u["x"], pts[:, 1] - u["y"]) <= BUNCH_RADIUS_TILES).sum()) - 1
+        u["card"] = "knight" if close >= BUNCH_MIN_NEIGHBOURS else "skeletons"
+    return units
 
 
 def draw_perception(img: np.ndarray, p: dict, fps: float | None = None) -> np.ndarray:
@@ -379,13 +289,13 @@ def draw_perception(img: np.ndarray, p: dict, fps: float | None = None) -> np.nd
 
 
 # ------------------------------------------------------------------ which screen is this?
-def screen_state(img: np.ndarray, cal: Calibration, dialog_roi=None) -> dict:
+def screen_state(img: np.ndarray, cal: Calibration, dialog_roi=None, hsv: np.ndarray | None = None) -> dict:
     """Cheap colour checks, valid at any capture resolution (`cal` must match `img`).
       arena  : the river is visible where the calibration says it is -> we are on the battle screen
       hud    : the elixir bar (purple fill or its dark-blue track) is visible -> cards can be played
       dialog : a white tutorial speech bubble covers the lower arena (only meaningful when arena)
     The agent only acts when arena and hud are both true, so it can never tap in menus."""
-    hsv = cv2.cvtColor(img, cv2.COLOR_BGR2HSV)
+    hsv = to_hsv(img) if hsv is None else hsv
     h, w = img.shape[:2]
     pts = [cal.tile_to_px(x, RIVER_ROW) for x in np.linspace(5.2, 12.8, 40)]
     px = np.array([hsv[min(h - 1, int(y)), min(w - 1, int(x))] for x, y in pts]).astype(int)
@@ -419,12 +329,12 @@ def screen_state(img: np.ndarray, cal: Calibration, dialog_roi=None) -> dict:
 
 
 # ------------------------------------------------------------------ troops from their level badges
-def detect_badges(img: np.ndarray, cal: Calibration) -> list[dict]:
+def detect_badges(img: np.ndarray, cal: Calibration, hsv: np.ndarray | None = None) -> list[dict]:
     """Find troops without a trained detector: every troop carries a small level badge, crimson for
-    the enemy and blue for us. Returns unit dicts like UnitDetector (card type is unknown, so a
+    the enemy and blue for us. Returns unit dicts (card type is unknown, so a
     generic ground troop is reported). Coarse on purpose: it gives the policy positions to react to."""
     h, w = img.shape[:2]
-    hsv = cv2.cvtColor(img, cv2.COLOR_BGR2HSV)
+    hsv = to_hsv(img) if hsv is None else hsv
     hh, ss, vv = hsv[..., 0], hsv[..., 1], hsv[..., 2]
     tile_w = abs(cal.tile_to_px(1, 16)[0] - cal.tile_to_px(0, 16)[0])
     lo, hi = 0.36 * tile_w, 0.80 * tile_w  # a badge is about 0.55 tile wide

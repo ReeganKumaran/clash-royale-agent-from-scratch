@@ -157,9 +157,16 @@ class Policy(nn.Module):
         can_play = (gate[:, 1:] > NEG / 2).any(1)
         play = play & can_play
         slot = torch.where(can_play, slot, torch.zeros_like(slot))
-        tl = self.tile_logits(ctx, slot).float() / tile_temp
-        tile = tl.argmax(1) if greedy else torch.distributions.Categorical(logits=tl).sample()
-        tile_conf = torch.softmax(tl, 1).gather(1, tile[:, None])[:, 0]
+        # The 576-tile head runs only for rows that play a card (most decisions are "wait"); a
+        # waiting row's tile would be thrown away, so it gets tile 0 and confidence 0.
+        tile = torch.zeros_like(slot)
+        tile_conf = torch.zeros_like(q[:, 0])
+        rows = play.nonzero(as_tuple=True)[0]
+        if rows.numel():
+            tl = self.tile_logits({k: v[rows] for k, v in ctx.items()}, slot[rows]).float() / tile_temp
+            t = tl.argmax(1) if greedy else torch.distributions.Categorical(logits=tl).sample()
+            tile[rows] = t
+            tile_conf[rows] = torch.softmax(tl, 1).gather(1, t[:, None])[:, 0].to(tile_conf.dtype)
         actions = torch.where(play, 1 + slot * TILES + tile, torch.zeros_like(tile))
         return actions, q, tile_conf
 

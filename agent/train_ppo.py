@@ -21,7 +21,21 @@ from typing import Any
 import numpy as np
 import torch
 
-from agent.common import CKPT, ROOT, evaluate, load_checkpoint, load_policy, log_metrics, save_ckpt
+from agent.common import (
+    ROOT,
+    evaluate,
+    fraction,
+    load_checkpoint,
+    load_policy,
+    log_metrics,
+    non_negative_float,
+    non_negative_int,
+    positive_float,
+    positive_int,
+    run_dir,
+    run_name,
+    save_ckpt,
+)
 from agent.model import device
 from sim.env import CREnv
 
@@ -52,7 +66,8 @@ def clipped_policy_loss(
     logp: torch.Tensor, old_logp: torch.Tensor, adv: torch.Tensor, clip: float
 ) -> tuple[torch.Tensor, float]:
     """PPO-clip surrogate on normalized advantages; returns (loss, fraction of clipped ratios)."""
-    adv = (adv - adv.mean()) / (adv.std() + ADV_EPS)
+    spread = adv.std() if adv.numel() > 1 else adv.new_zeros(())  # std of one sample is NaN
+    adv = (adv - adv.mean()) / (spread + ADV_EPS)
     ratio = (logp - old_logp).exp()
     loss = -torch.min(ratio * adv, ratio.clamp(1 - clip, 1 + clip) * adv).mean()
     clipfrac = ((ratio - 1).abs() > clip).float().mean().item()
@@ -62,7 +77,13 @@ def clipped_policy_loss(
 def kl_to_reference(
     lq: torch.Tensor, lq_ref: torch.Tensor, lt: torch.Tensor | None, lt_ref: torch.Tensor | None
 ) -> torch.Tensor:
-    """KL(pi || pi_bc) for the decision head, plus the tile head on the rows that played a card."""
+    """KL anchor to the imitation policy, as used for the shipped run.
+
+    The decision term is the exact KL(pi || pi_bc) over [wait, slot0..3]. The tile term adds the
+    tile-head KL only on rows that played a card, for the slot the rollout chose, averaged over the
+    whole batch: a sample-based estimate weighted by the rollout's slot choices, not the exact KL of
+    the joint card-and-tile distribution.
+    """
     kl_gate = (lq.exp() * (lq - lq_ref)).sum(1)
     kl = kl_gate.mean()
     if lt is not None and lt_ref is not None:
@@ -79,34 +100,45 @@ def _pct(v: float | None) -> str:
     return "n/a" if v is None else f"{v:.1%}"
 
 
-def parse_args() -> argparse.Namespace:
-    """Command-line hyper-parameters (defaults are the ones used for the shipped run)."""
-    ap = argparse.ArgumentParser()
+def _build_arg_parser() -> argparse.ArgumentParser:
+    """CLI options; numeric options are validated by their argparse types."""
+    ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("--bc", default="checkpoints/bc/final.pt")
-    ap.add_argument("--run", default="ppo")
-    ap.add_argument("--bot-epochs", type=int, default=15)
-    ap.add_argument("--selfplay-epochs", type=int, default=15)
-    ap.add_argument("--iters-per-epoch", type=int, default=8)
-    ap.add_argument("--envs", type=int, default=128)
-    ap.add_argument("--workers", type=int, default=8)
-    ap.add_argument("--horizon", type=int, default=128)
-    ap.add_argument("--lr", type=float, default=2e-5)
-    ap.add_argument("--gamma", type=float, default=0.995)
-    ap.add_argument("--lam", type=float, default=0.95)
-    ap.add_argument("--clip", type=float, default=0.1)
-    ap.add_argument("--ppo-epochs", type=int, default=3)
-    ap.add_argument("--minibatch", type=int, default=1024)
-    ap.add_argument("--vf-coef", type=float, default=0.5)
-    ap.add_argument("--ent-coef", type=float, default=0.002)
-    ap.add_argument("--kl-coef", type=float, default=0.05)
-    ap.add_argument("--wait-temp", type=float, default=0.3, help="play/wait temperature while training")
-    ap.add_argument("--card-temp", type=float, default=1.0)
-    ap.add_argument("--tile-temp", type=float, default=1.0)
+    ap.add_argument("--run", type=run_name, default="ppo")
+    ap.add_argument("--bot-epochs", type=non_negative_int, default=15)
+    ap.add_argument("--selfplay-epochs", type=non_negative_int, default=15)
+    ap.add_argument("--iters-per-epoch", type=positive_int, default=8)
+    ap.add_argument("--envs", type=positive_int, default=128)
+    ap.add_argument("--workers", type=positive_int, default=8)
+    ap.add_argument("--horizon", type=positive_int, default=128)
+    ap.add_argument("--lr", type=positive_float, default=2e-5)
+    ap.add_argument("--gamma", type=fraction, default=0.995)
+    ap.add_argument("--lam", type=fraction, default=0.95)
+    ap.add_argument("--clip", type=positive_float, default=0.1)
+    ap.add_argument("--ppo-epochs", type=positive_int, default=3)
+    ap.add_argument("--minibatch", type=positive_int, default=1024)
+    ap.add_argument("--vf-coef", type=non_negative_float, default=0.5)
+    ap.add_argument("--ent-coef", type=non_negative_float, default=0.002)
+    ap.add_argument("--kl-coef", type=non_negative_float, default=0.05)
+    ap.add_argument("--wait-temp", type=positive_float, default=0.3, help="play/wait temperature while training")
+    ap.add_argument("--card-temp", type=positive_float, default=1.0)
+    ap.add_argument("--tile-temp", type=positive_float, default=1.0)
     ap.add_argument("--enemy-deck", default="default")
-    ap.add_argument("--eval-games", type=int, default=200)
-    ap.add_argument("--value-warmup-iters", type=int, default=4)
-    ap.add_argument("--device", default=None, help="mps|cuda|cpu (default: best available)")
-    return ap.parse_args()
+    ap.add_argument("--eval-games", type=positive_int, default=200)
+    ap.add_argument("--value-warmup-iters", type=non_negative_int, default=4)
+    ap.add_argument("--device", choices=("mps", "cuda", "cpu"), default=None, help="default: best available")
+    return ap
+
+
+def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
+    """Parse and cross-check the hyper-parameters (defaults are the ones used for the shipped run)."""
+    ap = _build_arg_parser()
+    a = ap.parse_args(argv)
+    if a.bot_epochs + a.selfplay_epochs < 1:
+        ap.error("--bot-epochs plus --selfplay-epochs must be at least 1")
+    if a.selfplay_epochs and (a.envs < 2 or a.workers < 2):
+        ap.error("self-play splits --envs and --workers in two: both must be at least 2")
+    return a
 
 
 def _reset_env(env: CREnv, count: int, base_seed: int) -> tuple[np.ndarray, np.ndarray]:
@@ -210,9 +242,67 @@ def _ppo_update(
             ep_stats["loss"].append(loss.item())
 
 
+class _EnvPools:
+    """The simulator worker pools of one run: all vs the bot, then split bot / self-play.
+
+    `close()` shuts every pool down; main() calls it in a `finally`, so a crash mid-run does not
+    leave Node workers behind.
+    """
+
+    def __init__(self, a: argparse.Namespace) -> None:
+        self.a = a
+        self.selfplay: CREnv | None = None
+        self.bot = CREnv(a.envs, a.workers, enemy_deck=a.enemy_deck, enemy="bot")
+        try:
+            self.state = {"bot": _reset_env(self.bot, a.envs, SEED_BASE), "selfplay": (None, None)}
+        except BaseException:
+            self.bot.close()  # a failed first reset must not leave the workers running
+            raise
+
+    def start_selfplay(self, epoch: int) -> None:
+        """Re-split the envs half vs the bot, half vs past checkpoints (once, at the first self-play epoch)."""
+        a, n_sp = self.a, self.a.envs // 2
+        self.bot.close()
+        self.bot = CREnv(a.envs - n_sp, a.workers // 2, enemy_deck=a.enemy_deck, enemy="bot")
+        self.selfplay = CREnv(n_sp, a.workers // 2, enemy_deck="default", enemy="policy")  # close() owns both
+        self.state["bot"] = _reset_env(self.bot, a.envs - n_sp, SEED_BASE + 1_000_000 * epoch)
+        self.state["selfplay"] = _reset_env(self.selfplay, n_sp, SEED_BASE + 1_000_000 * epoch + 500_000)
+
+    def groups(self) -> list[tuple[str, CREnv]]:
+        """(name, env) pairs that take part in this iteration's rollout."""
+        return [("bot", self.bot)] + ([("selfplay", self.selfplay)] if self.selfplay is not None else [])
+
+    def close(self) -> None:
+        self.bot.close()
+        if self.selfplay is not None:
+            self.selfplay.close()
+
+
+def _to_batch(raw: dict[str, np.ndarray], last_val: np.ndarray, a: argparse.Namespace, dev: torch.device) -> dict:
+    """GAE advantages and returns for one rollout, as flat tensors on `dev`."""
+    adv, ret = compute_gae(raw["rew"], raw["val"], raw["done"].astype(np.float32), last_val, a.gamma, a.lam)
+    batch = {k: torch.from_numpy(raw[k]).to(dev) for k in ("obs", "mask", "act", "logp")}
+    batch["adv"] = torch.from_numpy(adv.reshape(-1)).to(dev)
+    batch["ret"] = torch.from_numpy(ret.reshape(-1)).to(dev)
+    return batch
+
+
+def _print_epoch(row: dict[str, Any], selfplay: bool) -> None:
+    sp = f" vs-self {_pct(row['train_win_vs_self'])}" if selfplay else ""
+    print(
+        f"epoch {row['epoch']} [{row['phase']}] loss {row['loss']:.3f} pg {row['pg']:.4f} vf {row['vf']:.4f} "
+        f"ent {row['ent']:.3f} kl_bc {row['kl_bc']:.4f} clip {row['clipfrac']:.3f} | "
+        f"train vs-bot {_pct(row['train_win_vs_bot'])}{sp} | EVAL win {row['win_rate']:.1%} "
+        f"draw {row['draw_rate']:.1%} crowns {row['crowns_for']:.2f}-{row['crowns_against']:.2f} "
+        f"cards {row['cards_per_game']:.1f} | {row['train_sec']:.0f}s",
+        flush=True,
+    )
+
+
 def main() -> None:
     """BC-initialized PPO: bot epochs, then 50/50 bot and self-play epochs."""
     a = parse_args()
+    out_dir = run_dir(a.run)
     torch.manual_seed(0)
     random.seed(0)
     np.random.seed(0)
@@ -226,82 +316,54 @@ def main() -> None:
     pool = [str(ROOT / a.bc)]
     temps = {"wait_temp": a.wait_temp, "card_temp": a.card_temp, "tile_temp": a.tile_temp}
     opt = torch.optim.Adam(policy.parameters(), lr=a.lr, eps=1e-5)
-
-    n_sp = a.envs // 2
-    env_bot = CREnv(a.envs, a.workers, enemy_deck=a.enemy_deck, enemy="bot")
-    env_sp = None
-    obs_b, mask_b = _reset_env(env_bot, a.envs, SEED_BASE)
-    obs_s = mask_s = None
-
-    ev = evaluate(policy, a.eval_games, workers=a.workers)
-    print(f"start (BC init): eval win {ev['win_rate']:.1%}", flush=True)
-    total_epochs = a.bot_epochs + a.selfplay_epochs
-    it_global = 0
-    for epoch in range(1, total_epochs + 1):
-        selfplay = epoch > a.bot_epochs
-        if selfplay and env_sp is None:
-            env_bot.close()
-            env_bot = CREnv(a.envs - n_sp, a.workers // 2, enemy_deck=a.enemy_deck, enemy="bot")
-            env_sp = CREnv(n_sp, a.workers // 2, enemy_deck="default", enemy="policy")
-            obs_b, mask_b = _reset_env(env_bot, a.envs - n_sp, SEED_BASE + 1_000_000 * epoch)
-            obs_s, mask_s = _reset_env(env_sp, n_sp, SEED_BASE + 1_000_000 * epoch + 500_000)
-        t0 = time.time()
-        ep_stats: dict[str, list[float]] = {k: [] for k in ("pg", "vf", "ent", "kl_bc", "clipfrac", "loss")}
-        train_results: dict[str, list[dict]] = {"bot": [], "selfplay": []}
-        for _ in range(a.iters_per_epoch):
-            it_global += 1
-            if selfplay:
-                opp_path = random.choice([*pool[-OPPONENT_POOL_RECENT:], pool[0]])
-                opponent.load_state_dict(load_checkpoint(opp_path)["model"])
-            groups = [("bot", env_bot)] + ([("selfplay", env_sp)] if selfplay else [])
-            state = {"bot": (obs_b, mask_b), "selfplay": (obs_s, mask_s)}
-            raw, state, it_res, last_val = _collect_rollout(policy, opponent, groups, state, a.horizon, temps, dev)
-            for k in train_results:
-                train_results[k].extend(it_res[k])
-            obs_b, mask_b = state["bot"]
-            obs_s, mask_s = state["selfplay"]
-            adv, ret = compute_gae(raw["rew"], raw["val"], raw["done"].astype(np.float32), last_val, a.gamma, a.lam)
-            batch = {
-                "obs": torch.from_numpy(raw["obs"]).to(dev),
-                "mask": torch.from_numpy(raw["mask"]).to(dev),
-                "act": torch.from_numpy(raw["act"]).to(dev),
-                "logp": torch.from_numpy(raw["logp"]).to(dev),
-                "adv": torch.from_numpy(adv.reshape(-1)).to(dev),
-                "ret": torch.from_numpy(ret.reshape(-1)).to(dev),
-            }
-            _ppo_update(policy, ref, opt, batch, a, temps, it_global <= a.value_warmup_iters, ep_stats)
-        train_sec = time.time() - t0
-        ckpt = CKPT / a.run / f"epoch{epoch:02d}.pt"
-        save_ckpt(policy, ckpt, {"phase": "ppo-selfplay" if selfplay else "ppo-bot", "epoch": epoch})
-        pool.append(str(ckpt))
+    envs = _EnvPools(a)
+    try:
         ev = evaluate(policy, a.eval_games, workers=a.workers)
-        row = {
-            "run": a.run,
-            "phase": "ppo-selfplay" if selfplay else "ppo-bot",
-            "epoch": epoch,
-            **{k: float(np.mean(v)) if v else None for k, v in ep_stats.items()},
-            "train_win_vs_bot": win_rate(train_results["bot"]),
-            "train_win_vs_self": win_rate(train_results["selfplay"]),
-            "train_games": len(train_results["bot"]) + len(train_results["selfplay"]),
-            "train_sec": train_sec,
-            "ckpt": str(ckpt.relative_to(ROOT)),
-            **ev,
-        }
-        log_metrics(row)
-        sp = f" vs-self {_pct(row['train_win_vs_self'])}" if selfplay else ""
-        print(
-            f"epoch {epoch} [{row['phase']}] loss {row['loss']:.3f} pg {row['pg']:.4f} vf {row['vf']:.4f} "
-            f"ent {row['ent']:.3f} "
-            f"kl_bc {row['kl_bc']:.4f} clip {row['clipfrac']:.3f} | train vs-bot {_pct(row['train_win_vs_bot'])}{sp} "
-            f"| EVAL win {ev['win_rate']:.1%} draw {ev['draw_rate']:.1%} "
-            f"crowns {ev['crowns_for']:.2f}-{ev['crowns_against']:.2f} "
-            f"cards {ev['cards_per_game']:.1f} | {train_sec:.0f}s",
-            flush=True,
-        )
-    save_ckpt(policy, CKPT / a.run / "final.pt", {"phase": "ppo", "epoch": total_epochs})
-    env_bot.close()
-    if env_sp:
-        env_sp.close()
+        print(f"start (BC init): eval win {ev['win_rate']:.1%}", flush=True)
+        total_epochs = a.bot_epochs + a.selfplay_epochs
+        it_global = 0
+        for epoch in range(1, total_epochs + 1):
+            selfplay = epoch > a.bot_epochs
+            phase = "ppo-selfplay" if selfplay else "ppo-bot"
+            if selfplay and envs.selfplay is None:
+                envs.start_selfplay(epoch)
+            t0 = time.time()
+            ep_stats: dict[str, list[float]] = {k: [] for k in ("pg", "vf", "ent", "kl_bc", "clipfrac", "loss")}
+            train_results: dict[str, list[dict]] = {"bot": [], "selfplay": []}
+            for _ in range(a.iters_per_epoch):
+                it_global += 1
+                if selfplay:
+                    opp_path = random.choice([*pool[-OPPONENT_POOL_RECENT:], pool[0]])
+                    opponent.load_state_dict(load_checkpoint(opp_path)["model"])
+                raw, envs.state, it_res, last_val = _collect_rollout(
+                    policy, opponent, envs.groups(), envs.state, a.horizon, temps, dev
+                )
+                for k in train_results:
+                    train_results[k].extend(it_res[k])
+                batch = _to_batch(raw, last_val, a, dev)
+                _ppo_update(policy, ref, opt, batch, a, temps, it_global <= a.value_warmup_iters, ep_stats)
+            train_sec = time.time() - t0
+            ckpt = out_dir / f"epoch{epoch:02d}.pt"
+            save_ckpt(policy, ckpt, {"phase": phase, "epoch": epoch})
+            pool.append(str(ckpt))
+            ev = evaluate(policy, a.eval_games, workers=a.workers)
+            row = {
+                "run": a.run,
+                "phase": phase,
+                "epoch": epoch,
+                **{k: float(np.mean(v)) if v else None for k, v in ep_stats.items()},
+                "train_win_vs_bot": win_rate(train_results["bot"]),
+                "train_win_vs_self": win_rate(train_results["selfplay"]),
+                "train_games": len(train_results["bot"]) + len(train_results["selfplay"]),
+                "train_sec": train_sec,
+                "ckpt": str(ckpt.relative_to(ROOT)),
+                **ev,
+            }
+            log_metrics(row)
+            _print_epoch(row, selfplay)
+        save_ckpt(policy, out_dir / "final.pt", {"phase": "ppo", "epoch": total_epochs})
+    finally:
+        envs.close()
 
 
 if __name__ == "__main__":

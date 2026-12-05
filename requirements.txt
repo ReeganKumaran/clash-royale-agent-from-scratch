@@ -8,8 +8,4 @@ streamlit==1.68.0
 altair==6.3.0
 # live play on an Android phone (screen capture, perception, taps)
 opencv-python==5.1.0.95
-pillow==13.0.0
-adbutils==2.12.0
 av==19.0.2
-# optional, only for live/train_yolo.py (no shipped result depends on it):
-# ultralytics==8.4.226
