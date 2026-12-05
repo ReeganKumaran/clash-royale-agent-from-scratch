@@ -18,9 +18,17 @@ from __future__ import annotations
 import argparse
 import json
 from pathlib import Path
+from typing import TYPE_CHECKING, NotRequired, TypedDict
 
 import cv2
 import numpy as np
+
+from live import device
+
+if TYPE_CHECKING:
+    from collections.abc import Sequence
+
+    from live.device import Frame
 
 ROOT = Path(__file__).resolve().parent.parent
 CAL = ROOT / "config" / "calibration.json"
@@ -38,28 +46,51 @@ STEPS = [
     "elixir bar LEFT end",
     "elixir bar RIGHT end",
 ]
+# How STEPS splits up: 4 arena corners, then the hand slots, then the two ends of the elixir bar.
+N_CORNER_CLICKS = 4
+HAND_CLICKS_END = 8
+# Hand-card crop relative to the spacing between slot centres (cards are taller than wide).
+CARD_W_PER_SLOT_SPACING = 0.85
+CARD_ASPECT = 1.2
+RIVER_GRID_ROWS = (15, 17)  # grid lines bounding the river, drawn in red
+MAX_WINDOW_H_PX = 900  # the calibration window is scaled down to fit a laptop screen
+
+
+class CalibrationData(TypedDict):
+    """Contents of config/calibration.json. Points are (x, y) pixels in the calibration screenshot."""
+
+    arena_corners: Sequence[Sequence[float]]  # top-left, top-right, bottom-right, bottom-left
+    hand_slots: Sequence[Sequence[float]]  # slot centres, left to right
+    elixir_bar: Sequence[Sequence[float]]  # left end, right end
+    image_size: Sequence[int]  # (w, h) of the screenshot the points were clicked on
+    device_size: NotRequired[Sequence[int]]  # (w, h) of the touch screen; defaults to image_size
 
 
 class Calibration:
-    """Screen geometry: tile<->pixel homography, hand-slot centres and the elixir bar."""
+    """Screen geometry: tile<->pixel homography, hand-slot centres and the elixir bar.
 
-    def __init__(self, d: dict):
+    Tile coordinates are in the player's frame (x 0..18 left to right, y 0..32 from the enemy back
+    line down); pixel coordinates are in a frame of size ``size``.
+    """
+
+    def __init__(self, d: CalibrationData) -> None:
         self.d = d
-        src = np.float32([[0, 0], [COLS, 0], [COLS, ROWS], [0, ROWS]])
-        dst = np.float32(d["arena_corners"])
+        src = np.array([[0, 0], [COLS, 0], [COLS, ROWS], [0, ROWS]], dtype=np.float32)
+        dst = np.array(d["arena_corners"], dtype=np.float32)
         self.H = cv2.getPerspectiveTransform(src, dst)  # tile -> pixel
         self.Hinv = np.linalg.inv(self.H)
-        self.hand = [tuple(p) for p in d["hand_slots"]]
-        self.elixir = [tuple(p) for p in d["elixir_bar"]]
-        self.size = tuple(d["image_size"])  # (w, h) of the calibration screenshot
+        self.hand = [(p[0], p[1]) for p in d["hand_slots"]]
+        self.elixir = [(p[0], p[1]) for p in d["elixir_bar"]]
+        w, h = d["image_size"]
+        self.size = (w, h)  # of the calibration screenshot
         sp = np.mean(np.diff(np.array(self.hand)[:, 0]))
-        self.card_w = int(sp * 0.85)
-        self.card_h = int(self.card_w * 1.2)
+        self.card_w = int(sp * CARD_W_PER_SLOT_SPACING)
+        self.card_h = int(self.card_w * CARD_ASPECT)
 
     @classmethod
     def load(cls, path: str | Path = CAL) -> Calibration:
         """Load a calibration saved by this tool (default config/calibration.json)."""
-        return cls(json.loads(Path(path).read_text()))
+        return cls(json.loads(Path(path).read_text(encoding="utf-8")))
 
     def tile_to_px(self, x: float, y: float) -> tuple[float, float]:
         """Tile coordinates (floats, 0..18 / 0..32) -> pixel (x, y)."""
@@ -75,13 +106,13 @@ class Calibration:
         p = self.Hinv @ np.array([px, py, 1.0])
         return float(p[0] / p[2]), float(p[1] / p[2])
 
-    def hand_crop(self, img: np.ndarray, slot: int) -> np.ndarray:
+    def hand_crop(self, img: Frame, slot: int) -> Frame:
         """Crop of hand-card slot ``slot`` (0..3) from a frame at calibration resolution."""
         cx, cy = self.hand[slot]
         x0, y0 = int(cx - self.card_w / 2), int(cy - self.card_h / 2)
         return img[max(0, y0) : y0 + self.card_h, max(0, x0) : x0 + self.card_w]
 
-    def for_image(self, img: np.ndarray) -> Calibration:
+    def for_image(self, img: Frame) -> Calibration:
         """This calibration if `img` has the calibrated size, else one rescaled to the image's size."""
         h, w = img.shape[:2]
         return self if tuple(self.size) == (w, h) else self.scaled_to(w, h)
@@ -90,7 +121,7 @@ class Calibration:
         """Calibration for a different capture resolution (e.g. scrcpy max_size)."""
         sx, sy = w / self.size[0], h / self.size[1]
 
-        def sc(pts):
+        def sc(pts: Sequence[Sequence[float]]) -> list[list[float]]:
             return [[p[0] * sx, p[1] * sy] for p in pts]
 
         return Calibration(
@@ -109,7 +140,7 @@ class Calibration:
         return px * dw / self.size[0], py * dh / self.size[1]
 
 
-def draw_grid(img: np.ndarray, cal: Calibration) -> np.ndarray:
+def draw_grid(img: Frame, cal: Calibration) -> Frame:
     """Copy of ``img`` with the tile grid, hand slots and elixir bar drawn on it (river rows in red)."""
     out = img.copy()
     for c in range(COLS + 1):
@@ -117,7 +148,7 @@ def draw_grid(img: np.ndarray, cal: Calibration) -> np.ndarray:
         cv2.line(out, tuple(map(int, a)), tuple(map(int, b)), (0, 255, 255), 1)
     for r in range(ROWS + 1):
         a, b = cal.tile_to_px(0, r), cal.tile_to_px(COLS, r)
-        col = (0, 0, 255) if r in (15, 17) else (0, 255, 255)
+        col = (0, 0, 255) if r in RIVER_GRID_ROWS else (0, 255, 255)
         cv2.line(out, tuple(map(int, a)), tuple(map(int, b)), col, 1)
     for x, y in cal.hand:
         cv2.rectangle(
@@ -132,37 +163,37 @@ def draw_grid(img: np.ndarray, cal: Calibration) -> np.ndarray:
     return out
 
 
-def _capture_source(a: argparse.Namespace) -> tuple[np.ndarray, tuple[int, int] | None]:
+def _capture_source(a: argparse.Namespace) -> tuple[Frame, tuple[int, int] | None]:
     """The screenshot to calibrate on (from --image or the phone) and the device screen size, if known."""
     if a.image:
         img = cv2.imread(a.image)
         if img is None:
             raise SystemExit(f"could not read image {a.image}")
-        return img, None
-    from live.device import ScreencapCapture, pick_serial, screen_size
-
-    serial = pick_serial(a.serial)
-    img = ScreencapCapture(serial).grab()
+        return np.asarray(img, dtype=np.uint8), None
+    serial = device.pick_serial(a.serial)
+    shot = device.ScreencapCapture(serial).grab()
     (ROOT / "config").mkdir(exist_ok=True)
-    cv2.imwrite(str(ROOT / "config" / "calibration_src.png"), img)
-    return img, screen_size(serial)
+    cv2.imwrite(str(ROOT / "config" / "calibration_src.png"), shot)
+    return shot, device.screen_size(serial)
 
 
-def _points_to_config(pts: list[list[float]], w: int, h: int) -> dict:
+def _points_to_config(pts: list[list[float]], w: int, h: int) -> CalibrationData:
     """Calibration dict from the clicked points so far (placeholders for points not clicked yet)."""
     return {
-        "arena_corners": pts[:4],
-        "hand_slots": pts[4:8] if len(pts) >= 8 else [[0, 0], [1, 0], [2, 0], [3, 0]],
-        "elixir_bar": pts[8:10] if len(pts) >= 10 else [[0, 0], [1, 0]],
+        "arena_corners": pts[:N_CORNER_CLICKS],
+        "hand_slots": (
+            pts[N_CORNER_CLICKS:HAND_CLICKS_END] if len(pts) >= HAND_CLICKS_END else [[0, 0], [1, 0], [2, 0], [3, 0]]
+        ),
+        "elixir_bar": pts[HAND_CLICKS_END : len(STEPS)] if len(pts) >= len(STEPS) else [[0, 0], [1, 0]],
         "image_size": [w, h],
     }
 
 
-def _render_clicks(img: np.ndarray, pts: list[list[float]], scale: float) -> np.ndarray:
+def _render_clicks(img: Frame, pts: list[list[float]], scale: float) -> Frame:
     """Downscaled view with numbered clicks, the grid once all points are in, and the next instruction."""
     h, w = img.shape[:2]
     base = draw_grid(img, Calibration(_points_to_config(pts, w, h))) if len(pts) >= len(STEPS) else img
-    view = cv2.resize(base, (int(w * scale), int(h * scale)))
+    view = np.asarray(cv2.resize(base, (int(w * scale), int(h * scale))), dtype=np.uint8)
     for i, (x, y) in enumerate(pts):
         pt = (int(x * scale), int(y * scale))
         cv2.circle(view, pt, 5, (0, 255, 0), -1)
@@ -173,9 +204,11 @@ def _render_clicks(img: np.ndarray, pts: list[list[float]], scale: float) -> np.
     return view
 
 
-def _save(img: np.ndarray, pts: list[list[float]], device_size: tuple[int, int] | None) -> None:
+def _save(img: Frame, pts: list[list[float]], device_size: tuple[int, int] | None) -> None:
+    """Write config/calibration.json and a picture of the resulting grid next to it."""
     h, w = img.shape[:2]
-    d = {**_points_to_config(pts, w, h), "device_size": list(device_size) if device_size else [w, h]}
+    d = _points_to_config(pts, w, h)
+    d["device_size"] = list(device_size) if device_size else [w, h]
     CAL.parent.mkdir(exist_ok=True)
     CAL.write_text(json.dumps(d, indent=1))
     cv2.imwrite(str(CAL.with_suffix(".png")), draw_grid(img, Calibration(d)))
@@ -189,7 +222,7 @@ def main() -> None:
     ap.add_argument("--serial")
     a = ap.parse_args()
     img, device_size = _capture_source(a)
-    scale = min(1.0, 900 / img.shape[0])
+    scale = min(1.0, MAX_WINDOW_H_PX / img.shape[0])
     pts: list[list[float]] = []
 
     def on_mouse(ev: int, x: int, y: int, *_: object) -> None:

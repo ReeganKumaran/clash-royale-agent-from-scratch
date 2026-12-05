@@ -7,19 +7,25 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+import importlib
 import logging
 import re
 import shutil
 import socket
 import struct
 import subprocess
+import sys
 import threading
 import time
 from pathlib import Path
-from typing import Protocol
+from typing import IO, TYPE_CHECKING, Literal, Protocol, overload
 
 import cv2
 import numpy as np
+import numpy.typing as npt
+
+if TYPE_CHECKING:
+    from types import ModuleType
 
 log = logging.getLogger(__name__)
 ROOT = Path(__file__).resolve().parent.parent
@@ -29,6 +35,14 @@ SERIAL_RE = re.compile(r"[A-Za-z0-9._:-]{1,64}")
 MAX_SCREEN_PX = 8192  # sanity bound for screen sizes reported by the device
 SCREENCAP_HEADER = 12  # width, height, pixel format (3 x uint32) before the raw RGBA pixels
 STALE_FRAME_S = 2.0  # a scrcpy frame older than this means the stream stalled: stop acting on it
+DEVICE_LINE_MIN_FIELDS = 2  # an `adb devices -l` row has at least a serial and a state
+# scrcpy start-up: how often to retry the forwarded socket, and how long to wait for the first frame.
+SCRCPY_CONNECT_ATTEMPTS = 60
+SCRCPY_CONNECT_RETRY_S = 0.15
+SCRCPY_FIRST_FRAME_TIMEOUT_S = 5.0
+
+# A captured screen: height x width x 3, BGR channel order (OpenCV's convention), 8 bits per channel.
+Frame = npt.NDArray[np.uint8]
 
 
 class Capture(Protocol):
@@ -36,9 +50,13 @@ class Capture(Protocol):
 
     name: str
 
-    def grab(self) -> np.ndarray: ...
+    def grab(self) -> Frame:
+        """Return the current screen as a BGR frame."""
+        ...
 
-    def close(self) -> None: ...
+    def close(self) -> None:
+        """Release the backend's processes and sockets."""
+        ...
 
 
 class AdbError(RuntimeError):
@@ -60,6 +78,14 @@ def screen_coord(v: float) -> int:
     return n
 
 
+@overload
+def adb(*args: str, serial: str | None = None, timeout: float = 10, binary: Literal[False] = False) -> str: ...
+
+
+@overload
+def adb(*args: str, serial: str | None = None, timeout: float = 10, binary: Literal[True]) -> bytes: ...
+
+
 def adb(*args: str, serial: str | None = None, timeout: float = 10, binary: bool = False) -> str | bytes:
     """Run one adb command and return its stdout (decoded text, or raw bytes if ``binary``).
 
@@ -79,7 +105,7 @@ def list_devices() -> list[dict[str, str]]:
     devs = []
     for ln in lines:
         parts = ln.split()
-        if len(parts) >= 2:
+        if len(parts) >= DEVICE_LINE_MIN_FIELDS:
             devs.append({"serial": parts[0], "state": parts[1], "desc": " ".join(parts[2:])})
     return devs
 
@@ -97,7 +123,7 @@ def pick_serial(serial: str | None = None) -> str:
     return devs[0]["serial"]
 
 
-def decode_screencap(raw: bytes) -> np.ndarray:
+def decode_screencap(raw: bytes) -> Frame:
     """Decode `screencap` output (12-byte header, then raw RGBA) into a BGR image, checking its size."""
     if len(raw) < SCREENCAP_HEADER:
         raise RuntimeError("screencap returned nothing")
@@ -108,7 +134,7 @@ def decode_screencap(raw: bytes) -> np.ndarray:
     if len(raw) < SCREENCAP_HEADER + n_px:
         raise RuntimeError(f"screencap returned {len(raw)} bytes, expected at least {SCREENCAP_HEADER + n_px}")
     img = np.frombuffer(raw[len(raw) - n_px :], dtype=np.uint8).reshape(h, w, 4)
-    return cv2.cvtColor(img, cv2.COLOR_RGBA2BGR)
+    return np.asarray(cv2.cvtColor(img, cv2.COLOR_RGBA2BGR), dtype=np.uint8)
 
 
 class ScreencapCapture:
@@ -116,10 +142,10 @@ class ScreencapCapture:
 
     name = "screencap"
 
-    def __init__(self, serial: str):
+    def __init__(self, serial: str) -> None:
         self.serial = validate_serial(serial)
 
-    def grab(self) -> np.ndarray:
+    def grab(self) -> Frame:
         """Capture one BGR frame."""
         raw = adb("exec-out", "screencap", serial=self.serial, binary=True, timeout=10)
         return decode_screencap(raw)
@@ -128,15 +154,25 @@ class ScreencapCapture:
         """Nothing to release; present for interface parity with ScrcpyCapture."""
 
 
+def _import_av() -> ModuleType:
+    """PyAV, imported on first use: it is an optional dependency that only the scrcpy path needs.
+
+    Raises ImportError when it is not installed (pip install av); open_capture then falls back.
+    """
+    return importlib.import_module("av")
+
+
 class ScrcpyCapture:  # pragma: no cover - needs scrcpy and a phone streaming H.264
-    """Fast path: run the scrcpy server (from a local scrcpy install) and decode its raw H.264
-    stream with PyAV in a background thread. grab() returns the latest decoded frame."""
+    """Fast path: decode the scrcpy server's raw H.264 stream in a background thread.
+
+    The server comes from a local scrcpy install and the stream is decoded with PyAV. grab()
+    returns the latest decoded frame, so it never blocks on the phone.
+    """
 
     name = "scrcpy"
 
-    def __init__(self, serial: str, max_size: int = 1024, port: int = 27199):
-        import av  # noqa: F401  (pip install av)
-
+    def __init__(self, serial: str, max_size: int = 1024, port: int = 27199) -> None:
+        _import_av()  # fail before touching the phone if the decoder is missing
         server, scrcpy_bin = self._find_server(), shutil.which("scrcpy")
         if not server or not scrcpy_bin:
             raise RuntimeError("scrcpy / scrcpy-server not found (brew install scrcpy)")
@@ -172,37 +208,43 @@ class ScrcpyCapture:  # pragma: no cover - needs scrcpy and a phone streaming H.
         )
         # `adb forward` accepts the TCP connection even before the server listens, then
         # closes it; retry until the first real bytes of the stream arrive.
-        self.sock, self.first = None, b""
-        for _ in range(60):
-            try:
-                s = socket.create_connection(("127.0.0.1", port), timeout=2)
-                s.settimeout(2)
-                data = s.recv(1 << 16)
-                if data:
-                    s.settimeout(None)
-                    self.sock, self.first = s, data
-                    break
-                s.close()
-            except OSError:
-                pass
-            time.sleep(0.15)
-        if self.sock is None:
+        stream = self._connect(port)
+        if stream is None:
             self.proc.kill()
             raise RuntimeError("could not connect to scrcpy server")
-        self.frame = None
-        self.frame_time = 0.0
+        self.sock, self.first = stream
+        self.frame: Frame | None = None
+        self.frame_time = 0.0  # time.time() of the latest decoded frame
         self.running = True
         self.t = threading.Thread(target=self._loop, daemon=True)
         self.t.start()
         t0 = time.time()
-        while self.frame is None and time.time() - t0 < 5:
+        while self.frame is None and time.time() - t0 < SCRCPY_FIRST_FRAME_TIMEOUT_S:
             time.sleep(0.02)
         if self.frame is None:
             self.close()
             raise RuntimeError("scrcpy produced no frames")
 
     @staticmethod
+    def _connect(port: int) -> tuple[socket.socket, bytes] | None:
+        """Connect to the forwarded stream; returns the socket and its first bytes, or None on failure."""
+        for _ in range(SCRCPY_CONNECT_ATTEMPTS):
+            try:
+                s = socket.create_connection(("127.0.0.1", port), timeout=2)
+                s.settimeout(2)
+                data = s.recv(1 << 16)
+                if data:
+                    s.settimeout(None)
+                    return s, data
+                s.close()
+            except OSError:
+                pass
+            time.sleep(SCRCPY_CONNECT_RETRY_S)
+        return None
+
+    @staticmethod
     def _find_server() -> str | None:
+        """Path of the scrcpy-server binary shipped with a local scrcpy install, if there is one."""
         for p in [
             "/opt/homebrew/share/scrcpy/scrcpy-server",
             "/usr/local/share/scrcpy/scrcpy-server",
@@ -213,8 +255,8 @@ class ScrcpyCapture:  # pragma: no cover - needs scrcpy and a phone streaming H.
         return None
 
     def _loop(self) -> None:
-        import av
-
+        """Decoder thread: parse the H.264 byte stream and keep only the newest frame."""
+        av = _import_av()
         codec = av.CodecContext.create("h264", "r")
         data = self.first
         while self.running:
@@ -231,7 +273,7 @@ class ScrcpyCapture:  # pragma: no cover - needs scrcpy and a phone streaming H.
                     self.frame_time = time.time()
             data = b""
 
-    def grab(self) -> np.ndarray:
+    def grab(self) -> Frame:
         """Return a copy of the most recently decoded frame; raise if the stream has stalled.
 
         A static screen still sends frames now and then, so a frame older than STALE_FRAME_S means
@@ -240,6 +282,7 @@ class ScrcpyCapture:  # pragma: no cover - needs scrcpy and a phone streaming H.
         """
         if not self.running or time.time() - self.frame_time > STALE_FRAME_S:
             raise RuntimeError(f"scrcpy stream stalled (last frame {time.time() - self.frame_time:.1f} s ago)")
+        assert self.frame is not None  # __init__ only returns once the first frame has arrived
         return self.frame.copy()
 
     def close(self) -> None:
@@ -269,20 +312,22 @@ def open_capture(serial: str, prefer: str = "auto") -> ScrcpyCapture | Screencap
 class Tapper:
     """Persistent `adb shell` so each tap doesn't pay process start-up."""
 
-    def __init__(self, serial: str):
+    def __init__(self, serial: str) -> None:
         cmd = [ADB, "-s", validate_serial(serial), "shell"]
         self.p = subprocess.Popen(cmd, stdin=subprocess.PIPE, text=True, bufsize=1)  # noqa: S603 - fixed adb binary
+        assert self.p.stdin is not None  # opened as a pipe just above
+        self.stdin: IO[str] = self.p.stdin
 
     def tap(self, x: float, y: float) -> None:
         """Tap device coordinates (x, y); only bounded integers ever reach the device shell."""
-        self.p.stdin.write(f"input tap {screen_coord(x)} {screen_coord(y)}\n")
-        self.p.stdin.flush()
+        self.stdin.write(f"input tap {screen_coord(x)} {screen_coord(y)}\n")
+        self.stdin.flush()
 
     def close(self) -> None:
         """Exit the shell, killing it if it does not exit promptly."""
         try:
-            self.p.stdin.write("exit\n")
-            self.p.stdin.flush()
+            self.stdin.write("exit\n")
+            self.stdin.flush()
             self.p.wait(timeout=2)
         except (OSError, ValueError, subprocess.TimeoutExpired):  # pipe already closed, or shell hung
             self.p.kill()
@@ -304,11 +349,13 @@ def main() -> None:  # pragma: no cover - interactive, needs a phone
     ap.add_argument("--capture", default="auto", choices=["auto", "scrcpy", "screencap"])
     ap.add_argument("--n", type=int, default=10)
     a = ap.parse_args()
-    print("adb devices:")
+    # The report is this command's output: send it, undecorated, to stdout.
+    logging.basicConfig(level=logging.INFO, format="%(message)s", stream=sys.stdout)
+    log.info("adb devices:")
     for d in list_devices():
-        print(f"  {d['serial']:24s} {d['state']:12s} {d['desc']}")
+        log.info("  %-24s %-12s %s", d["serial"], d["state"], d["desc"])
     serial = pick_serial(a.serial)
-    print(f"using {serial}, screen {screen_size(serial)}")
+    log.info("using %s, screen %s", serial, screen_size(serial))
     cap = open_capture(serial, a.capture)
     lat = []
     for _ in range(a.n):
@@ -317,27 +364,36 @@ def main() -> None:  # pragma: no cover - interactive, needs a phone
         lat.append((time.time() - t0) * 1000)
         if cap.name == "scrcpy":
             time.sleep(1 / 30)
-    if cap.name == "scrcpy":
+    if isinstance(cap, ScrcpyCapture):
         # grab() just copies the latest decoded frame; report delivered fps and frame age instead
-        seen, ages, t_end = set(), [], time.time() + 3
+        seen: set[float] = set()
+        ages: list[float] = []
+        t_end = time.time() + 3
         while time.time() < t_end:
             seen.add(cap.frame_time)
             ages.append((time.time() - cap.frame_time) * 1000)
             time.sleep(0.005)
-        print(
-            f"capture={cap.name}: grab {np.median(lat):.1f} ms, "
-            f"stream {len(seen) / 3:.0f} fps (static screens send fewer), "
-            f"decoded-frame age median {np.median(ages):.0f} ms (+ encoder/transport delay on the device)"
+        log.info(
+            "capture=%s: grab %.1f ms, stream %.0f fps (static screens send fewer), "
+            "decoded-frame age median %.0f ms (+ encoder/transport delay on the device)",
+            cap.name,
+            np.median(lat),
+            len(seen) / 3,
+            np.median(ages),
         )
     else:
-        print(
-            f"capture={cap.name}: median {np.median(lat):.0f} ms, "
-            f"min {min(lat):.0f}, max {max(lat):.0f} over {a.n} grabs"
+        log.info(
+            "capture=%s: median %.0f ms, min %.0f, max %.0f over %d grabs",
+            cap.name,
+            np.median(lat),
+            min(lat),
+            max(lat),
+            a.n,
         )
     out = ROOT / "config" / "last_frame.png"
     out.parent.mkdir(exist_ok=True)
     cv2.imwrite(str(out), img)
-    print(f"frame {img.shape[1]}x{img.shape[0]} saved to {out}")
+    log.info("frame %dx%d saved to %s", img.shape[1], img.shape[0], out)
     cap.close()
 
 

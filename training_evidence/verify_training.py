@@ -17,6 +17,7 @@ import json
 import sys
 import time
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 ROOT = Path(__file__).resolve().parent.parent
 if str(ROOT) not in sys.path:
@@ -29,13 +30,17 @@ from agent.common import EVAL_SEED0, evaluate, load_checkpoint, load_policy  # n
 from agent.model import Policy, device, param_count  # noqa: E402
 from sim.env import CREnv, random_masked_actions  # noqa: E402
 
+if TYPE_CHECKING:
+    from sim.env import GameResult
+
 GAMES, WORKERS = 100, 4
 BC, PPO = "checkpoints/bc/final.pt", "checkpoints/ppo/final.pt"
 
 
 def sha256(path: Path) -> str:
+    """SHA-256 of a file as hex, read in 1 MB blocks."""
     h = hashlib.sha256()
-    with open(path, "rb") as f:
+    with path.open("rb") as f:
         for block in iter(lambda: f.read(1 << 20), b""):
             h.update(block)
     return h.hexdigest()
@@ -43,7 +48,8 @@ def sha256(path: Path) -> str:
 
 def state(path: Path) -> dict[str, torch.Tensor]:
     """Model state dict of a checkpoint, loaded with the repo's safe (weights-only) loader."""
-    return load_checkpoint(path)["model"]
+    sd: dict[str, torch.Tensor] = load_checkpoint(path)["model"]
+    return sd
 
 
 def flat(sd: dict[str, torch.Tensor], keys: list[str]) -> torch.Tensor:
@@ -65,12 +71,14 @@ def quick_eval(label: str, policy: Policy) -> None:
 
 
 def section_model(dev: torch.device) -> None:
+    """Section 1: the parameter count of a Policy built from the code in this repo."""
     print("=== 1. The model, freshly built by our code (agent/model.py) ===")
     print(f"torch {torch.__version__}, device {dev}")
     print(f"Policy() parameters: {param_count(Policy()):,}")
 
 
 def section_hashes() -> None:
+    """Section 2: hash the shipped checkpoints and compare with training_evidence/manifest.json."""
     print("\n=== 2. File hashes of the shipped checkpoints (SHA-256) ===")
     manifest = json.loads((ROOT / "training_evidence/manifest.json").read_text())
     known = {e["path"]: e["sha256"] for e in manifest["checkpoints"]}
@@ -114,7 +122,7 @@ def section_provenance() -> None:
 def random_moves_win_rate() -> int:
     """Wins of uniformly random legal moves against the built-in bot over GAMES held-out games."""
     rng = np.random.default_rng(0)
-    results: list[dict | None] = [None] * GAMES
+    results: list[GameResult | None] = [None] * GAMES
     with CREnv(GAMES, WORKERS) as env:
         _, mask = env.reset(seeds=[EVAL_SEED0 + i for i in range(GAMES)])
         while any(r is None for r in results):
@@ -122,10 +130,11 @@ def random_moves_win_rate() -> int:
             for i in np.flatnonzero(done):
                 if results[i] is None:
                     results[i] = infos[i]
-    return sum(r["winner"] == "player" for r in results)
+    return sum(r is not None and r["winner"] == "player" for r in results)
 
 
 def section_quick_games(dev: torch.device) -> None:
+    """Section 4: 100-game checks of a fresh random Policy, both checkpoints and random legal moves."""
     print(
         f"\n=== 4. QUICK checks: {GAMES} games each vs the simulator's built-in bot, same deck, {WORKERS} workers ==="
     )
@@ -142,6 +151,7 @@ def section_quick_games(dev: torch.device) -> None:
 
 
 def section_headline() -> None:
+    """Section 5: quote the 1,000-game results recorded in runs/final_eval.json."""
     print("\n=== 5. The real result: 1,000 games per number (runs/final_eval.json, logs/final_eval.log) ===")
     fe = json.loads((ROOT / "runs/final_eval.json").read_text())
     for k in ("bc_epoch4|default", "ppo_final|default", "bc_epoch4|random", "ppo_final|random"):

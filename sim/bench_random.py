@@ -11,7 +11,7 @@ import time
 import numpy as np
 
 from agent.common import summarize_results
-from sim.env import CREnv, random_masked_actions
+from sim.env import CREnv, GameResult, random_masked_actions
 
 
 def main() -> None:
@@ -26,7 +26,8 @@ def main() -> None:
     rng = np.random.default_rng(0)
     with CREnv(a.envs, a.workers, enemy_deck=a.enemy_deck) as env:
         _obs, mask = env.reset(seeds=range(a.envs))
-        results, steps, t0 = [], 0, time.time()
+        results: list[GameResult] = []
+        steps, t0 = 0, time.time()
         while len(results) < a.games:
             _obs, mask, _rew, _done, infos = env.step(random_masked_actions(mask, rng))
             steps += a.envs

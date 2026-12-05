@@ -16,11 +16,11 @@ tokens + wait logit, detached value head, split play/wait vs card decoding.
 from __future__ import annotations
 
 import sys
-from typing import Any
+from typing import Any, TypedDict
 
 import torch
-import torch.nn as nn
-import torch.nn.functional as F
+from torch import nn
+from torch.nn import functional
 
 MAX_ENTITIES, ENT_FEATS, GLOBAL_FEATS = 64, 6, 15
 OBS_DIM = MAX_ENTITIES * ENT_FEATS + GLOBAL_FEATS
@@ -30,6 +30,17 @@ VOCAB = 37  # 0 pad, 1..34 cards, 35 princess tower, 36 king tower
 NEG = -1e9  # logit used to mask illegal actions
 PARAM_LIMIT = 10_000_000  # PS-AI-02 hard limit on policy parameters
 DEFAULT_CONFIG: dict[str, Any] = {"d": 128, "layers": 3, "heads": 4, "ff": 512, "dropout": 0.0}
+ENTITY_PRESENT_MIN = 0.5  # an entity slot's "present" feature is 1 for a real unit, 0 for padding
+EVEN_ODDS = 0.5  # greedy decoding plays a card when P(wait) is below this
+LOG_FLOOR = -30.0  # clamp for log-probs inside p * log p, so a masked entry contributes 0 instead of NaN
+
+
+class DecodeTemps(TypedDict):
+    """Sampling temperatures of the split decoding; pass as `policy.act(obs, mask, **temps)`."""
+
+    wait_temp: float  # play-vs-wait (0.1 = near greedy)
+    card_temp: float  # which hand slot, given "play"
+    tile_temp: float  # which tile, given the card
 
 
 def split_obs(obs: torch.Tensor) -> dict[str, torch.Tensor]:
@@ -41,7 +52,7 @@ def split_obs(obs: torch.Tensor) -> dict[str, torch.Tensor]:
         "ent_type": ents[..., 0].long(),
         "ent_side": ents[..., 1].long(),
         "ent_feat": ents[..., 2:5],
-        "ent_pad": ents[..., 5] < 0.5,
+        "ent_pad": ents[..., 5] < ENTITY_PRESENT_MIN,
         "state": g[:, :10],
         "hand": g[:, 10:14].long(),
         "next": g[:, 14].long(),
@@ -49,14 +60,18 @@ def split_obs(obs: torch.Tensor) -> dict[str, torch.Tensor]:
 
 
 def split_mask(mask: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-    """mask [B, 2305] bool -> gate mask [B, 5], tile mask [B, 4, 576]."""
+    """Split a legal-action mask [B, 2305] into a gate mask [B, 5] and a per-slot tile mask [B, 4, 576]."""
     tiles = mask[:, 1:].view(-1, SLOTS, TILES)
     gate = torch.cat([mask[:, :1], tiles.any(-1)], 1)
     return gate, tiles
 
 
 class Policy(nn.Module):
-    """Board-as-tokens Transformer policy with gate (wait / card), tile and value heads."""
+    """Board-as-tokens Transformer policy with gate (wait / card), tile and value heads.
+
+    The constructor arguments are the architecture config a checkpoint stores: `d` is the token
+    width, `ff` the feed-forward width, and `d` must be divisible by `heads`.
+    """
 
     def __init__(self, d: int = 128, layers: int = 3, heads: int = 4, ff: int = 512, dropout: float = 0.0) -> None:
         super().__init__()
@@ -82,12 +97,13 @@ class Policy(nn.Module):
         self.tile_ctx = nn.Sequential(nn.Linear(2 * d, d), nn.GELU(), nn.Linear(d, d))
         self.tile_attn = nn.MultiheadAttention(d, heads, batch_first=True)
         self.tile_norm = nn.LayerNorm(d)
-        self.tile_out = nn.Sequential(nn.Linear(d, d), nn.GELU(), nn.Linear(d, 1))
+        tile_hidden, tile_final = nn.Linear(d, d), nn.Linear(d, 1)
+        self.tile_out = nn.Sequential(tile_hidden, nn.GELU(), tile_final)
         # value
         self.value_head = nn.Sequential(nn.Linear(d, d), nn.GELU(), nn.Linear(d, 1))
         # Gentle init: start as a near-uniform policy.
-        nn.init.zeros_(self.tile_out[-1].weight)
-        nn.init.zeros_(self.tile_out[-1].bias)
+        nn.init.zeros_(tile_final.weight)
+        nn.init.zeros_(tile_final.bias)
 
     # ------------------------------------------------------------------ trunk
     def encode(self, obs: torch.Tensor, gate_mask: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
@@ -109,7 +125,7 @@ class Policy(nn.Module):
     def forward(
         self, obs: torch.Tensor, mask: torch.Tensor
     ) -> tuple[torch.Tensor, torch.Tensor, dict[str, torch.Tensor]]:
-        """Returns masked gate logits [B,5], value [B], and a context for tile_logits."""
+        """Run the trunk; returns masked gate logits [B,5], value [B] and a context for tile_logits."""
         gate_mask, tile_mask = split_mask(mask)
         h, pad = self.encode(obs, gate_mask)
         cls, hand_h = h[:, 0], h[:, 2:6]
@@ -121,7 +137,7 @@ class Policy(nn.Module):
         return gate, value, ctx
 
     def tile_logits(self, ctx: dict[str, torch.Tensor], slot: torch.Tensor) -> torch.Tensor:
-        """slot: [B] long in 0..3 (hand index). Returns masked logits [B, 576]."""
+        """Masked tile logits [B, 576] for the card in hand `slot` ([B] long, 0..3) of each row."""
         b = slot.shape[0]
         idx = torch.arange(b, device=slot.device)
         card_h = ctx["hand_h"][idx, slot]
@@ -129,7 +145,7 @@ class Policy(nn.Module):
         qy = self.tile_pos.expand(b, -1, -1) + c
         a, _ = self.tile_attn(qy, ctx["h"], ctx["h"], key_padding_mask=ctx["pad"], need_weights=False)
         t = self.tile_norm(qy + a)
-        logits = self.tile_out(t)[..., 0]
+        logits: torch.Tensor = self.tile_out(t)[..., 0]
         return logits.masked_fill(~ctx["tile_mask"][idx, slot], NEG)
 
     # ------------------------------------------------------------------ acting
@@ -141,19 +157,23 @@ class Policy(nn.Module):
         wait_temp: float = 1.0,
         card_temp: float = 1.0,
         tile_temp: float = 1.0,
+        *,
         greedy: bool = False,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-        """Sample actions. Split decoding: play-vs-wait at wait_temp, which card at card_temp,
-        which tile at tile_temp. Returns (actions [B], decision probs [B,5], tile conf [B])."""
+        """Sample one action per row (or take the most likely one with `greedy`).
+
+        Split decoding: play-vs-wait at wait_temp, which card at card_temp, which tile at
+        tile_temp. Returns (actions [B], decision probs [B,5], tile confidence [B]).
+        """
         gate, _value, ctx = self.forward(obs, mask)
         lq = gate_logq(gate, wait_temp, card_temp)
         q = lq.exp()
         if greedy:
-            play = q[:, 0] < 0.5
+            play = q[:, 0] < EVEN_ODDS
             slot = gate[:, 1:].argmax(1)
         else:
             play = torch.rand_like(q[:, 0]) >= q[:, 0]
-            slot = torch.distributions.Categorical(logits=lq[:, 1:]).sample()
+            slot = _sample(lq[:, 1:])
         can_play = (gate[:, 1:] > NEG / 2).any(1)
         play = play & can_play
         slot = torch.where(can_play, slot, torch.zeros_like(slot))
@@ -164,7 +184,7 @@ class Policy(nn.Module):
         rows = play.nonzero(as_tuple=True)[0]
         if rows.numel():
             tl = self.tile_logits({k: v[rows] for k, v in ctx.items()}, slot[rows]).float() / tile_temp
-            t = tl.argmax(1) if greedy else torch.distributions.Categorical(logits=tl).sample()
+            t = tl.argmax(1) if greedy else _sample(tl)
             tile[rows] = t
             tile_conf[rows] = torch.softmax(tl, 1).gather(1, t[:, None])[:, 0].to(tile_conf.dtype)
         actions = torch.where(play, 1 + slot * TILES + tile, torch.zeros_like(tile))
@@ -181,8 +201,10 @@ class Policy(nn.Module):
         tile_temp: float = 1.0,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor | None, torch.Tensor]:
         """Score actions under the same tempered split distribution `act` samples from.
+
         Returns logp, entropy, value, decision log-probs [B,5], tile log-probs for the play rows
-        only [n_play,576] (None if no row played), play flag [B]."""
+        only [n_play,576] (None if no row played), play flag [B].
+        """
         gate, value, ctx = self.forward(obs, mask)
         lq = gate_logq(gate, wait_temp, card_temp)
         play = actions > 0
@@ -190,16 +212,16 @@ class Policy(nn.Module):
         tile_a = torch.where(play, (actions - 1) % TILES, torch.zeros_like(actions))
         gate_idx = torch.where(play, slot_a + 1, torch.zeros_like(actions))
         logp = lq.gather(1, gate_idx[:, None])[:, 0]
-        entropy = -(lq.exp() * lq.clamp(min=-30)).sum(1)
+        entropy = -(lq.exp() * lq.clamp(min=LOG_FLOOR)).sum(1)
         # The 576-tile head is only needed for the rows that actually played a card (~10% of
         # samples). Running it on every row costs ~10x the memory and time for nothing.
         lt = None
         if play.any():
             pi = play.nonzero(as_tuple=True)[0]
             sub = {k: v[pi] for k, v in ctx.items()}
-            lt = F.log_softmax(self.tile_logits(sub, slot_a[pi]).float() / tile_temp, 1)  # [n_play, 576]
+            lt = functional.log_softmax(self.tile_logits(sub, slot_a[pi]).float() / tile_temp, 1)  # [n_play, 576]
             logp = logp + torch.zeros_like(logp).scatter(0, pi, lt.gather(1, tile_a[pi][:, None])[:, 0])
-            entropy = entropy + torch.zeros_like(entropy).scatter(0, pi, -(lt.exp() * lt.clamp(min=-30)).sum(1))
+            entropy = entropy + torch.zeros_like(entropy).scatter(0, pi, -(lt.exp() * lt.clamp(min=LOG_FLOOR)).sum(1))
         return logp, entropy, value, lq, lt, play
 
 
@@ -208,17 +230,25 @@ def gate_logq(gate: torch.Tensor, wait_temp: float = 1.0, card_temp: float = 1.0
 
     p = softmax(gate). Play-vs-wait uses the binary logit log(p_play/p_wait) sharpened by
     wait_temp (0.1 = near greedy); given "play", the slot is softmax(slot logits / card_temp)
-    over legal slots. If no slot is legal, wait has probability 1."""
+    over legal slots. If no slot is legal, wait has probability 1.
+    """
     g = gate.float()
-    lp = F.log_softmax(g, 1)
+    lp = functional.log_softmax(g, 1)
     can_play = (g[:, 1:] > NEG / 2).any(1)
     lw = lp[:, 0]
     lplay = torch.logsumexp(lp[:, 1:], 1)
     z = (lplay - lw) / wait_temp
-    lw_t = torch.where(can_play, F.logsigmoid(-z), torch.zeros_like(z))
-    lplay_t = torch.where(can_play, F.logsigmoid(z), torch.full_like(z, NEG))
-    lc = F.log_softmax(g[:, 1:] / card_temp, 1)
+    lw_t = torch.where(can_play, functional.logsigmoid(-z), torch.zeros_like(z))
+    lplay_t = torch.where(can_play, functional.logsigmoid(z), torch.full_like(z, NEG))
+    lc = functional.log_softmax(g[:, 1:] / card_temp, 1)
     return torch.cat([lw_t[:, None], lplay_t[:, None] + lc], 1).clamp(min=NEG)
+
+
+def _sample(logits: torch.Tensor) -> torch.Tensor:
+    """One categorical draw per row of `logits` [B, K]; returns indices [B]."""
+    dist = torch.distributions.Categorical(logits=logits)
+    drawn: torch.Tensor = dist.sample()  # type: ignore[no-untyped-call]  # torch ships sample() unannotated
+    return drawn
 
 
 def param_count(m: nn.Module) -> int:
@@ -240,7 +270,8 @@ def main(config: dict[str, Any] | None = None) -> int:
     n = param_count(m)
     within = n < PARAM_LIMIT
     verdict = "OK" if within else "TOO BIG"
-    print(f"Policy params: {n:,} ({n / 1e6:.3f} M), {n / PARAM_LIMIT:.1%} of the {PARAM_LIMIT:,} limit: {verdict}")
+    # The two prints are this command's output: CI's "Parameter budget" step shows them in the build log.
+    print(f"Policy params: {n:,} ({n / 1e6:.3f} M), {n / PARAM_LIMIT:.1%} of the {PARAM_LIMIT:,} limit: {verdict}")  # noqa: T201
     obs = torch.zeros(3, OBS_DIM)
     obs[:, 384 + 10 : 384 + 15] = 1
     obs[:, 5] = 1
@@ -248,7 +279,7 @@ def main(config: dict[str, Any] | None = None) -> int:
     mask[:, 0] = True
     mask[:, 1 + 17 * 18 : 1 + TILES] = True
     a, p, _c = m.act(obs, mask)
-    print("smoke act:", a.tolist(), "gate probs:", p[0].tolist())
+    print("smoke act:", a.tolist(), "gate probs:", p[0].tolist())  # noqa: T201
     return 0 if within else 1
 
 

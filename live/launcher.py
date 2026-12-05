@@ -18,44 +18,57 @@ from __future__ import annotations
 import argparse
 import contextlib
 import json
-import os
+import logging
 import re
 import subprocess
 import sys
 import time
 from pathlib import Path
+from typing import TYPE_CHECKING, Any
 
 import cv2
-import numpy as np
 
 from agent.common import CheckpointError, positive_float, resolve_checkpoint_path
 from live.calibrate import Calibration
 from live.device import AdbError, ScreencapCapture, adb, pick_serial, screen_coord, validate_serial
 from live.locks import acquire_pidfile, pid_alive
-from live.obs_builder import CARD_IDS
+from live.obs_builder import CARD_IDS, MAX_ELIXIR
 from live.perception import screen_state
 
+if TYPE_CHECKING:
+    import numpy as np
+
+    from live.device import Capture
+
+    # config/launcher.json as parsed JSON; load_config checks every value that reaches adb or a path.
+    Config = dict[str, Any]
+
+log = logging.getLogger(__name__)
 ROOT = Path(__file__).resolve().parent.parent
 STATUS = ROOT / "runs" / "launcher_status.json"
 UI = ROOT / "templates" / "ui"
 
 
 def status(state: str, msg: str) -> None:
-    """Atomically publish launcher progress for the dashboard and echo it to stdout."""
+    """Atomically publish launcher progress for the dashboard and echo it to the log."""
     STATUS.parent.mkdir(exist_ok=True)
     tmp = STATUS.with_suffix(".tmp")
     tmp.write_text(json.dumps({"ts": time.time(), "state": state, "msg": msg}))
-    os.replace(tmp, STATUS)
-    print(f"[launcher] {state}: {msg}", flush=True)
+    tmp.replace(STATUS)
+    log.info("%s: %s", state, msg)
 
 
 class Matcher:
-    """Template matcher for the menu/UI buttons the launcher is allowed to press."""
+    """Template matcher for the menu/UI buttons the launcher is allowed to press.
 
-    def __init__(self, cfg: dict):
-        self.regions = cfg["templates"]
+    Regions and returned positions are in the pixel frame of the config's "frame_size"
+    ([width, height]); frames of any other size are resized to it before matching.
+    """
+
+    def __init__(self, cfg: Config) -> None:
+        self.regions: dict[str, list[int]] = cfg["templates"]
         self.tpl = {k: cv2.imread(str(UI / f"{k}.png")) for k in self.regions}
-        self.size = cfg["frame_size"]
+        self.size: list[int] = cfg["frame_size"]
 
     def score(self, img: np.ndarray, name: str, margin: int = 8) -> float:
         """Best normalised match score of template ``name`` around its configured region."""
@@ -75,8 +88,10 @@ class Matcher:
         return self.score(img, name) >= thr
 
     def locate(self, img: np.ndarray, name: str, region: list[int]) -> tuple[float, tuple[int, int] | None]:
-        """Best match of a template anywhere inside region (frame coords) -> (score, (cx, cy)) in frame coords.
-        Used for menu buttons whose position shifts as the account unlocks more menu entries."""
+        """Best match of a template anywhere inside `region`: (score, centre (cx, cy)), all in frame coords.
+
+        Used for menu buttons whose position shifts as the account unlocks more menu entries.
+        """
         t = self.tpl.get(name)
         if t is None:
             return 0.0, None
@@ -99,6 +114,11 @@ DEFAULT_CKPT, FALLBACK_CKPT = "checkpoints/ppo/final.pt", "checkpoints/bc/final.
 ACTIVITY_RE = re.compile(r"[A-Za-z][A-Za-z0-9_.]*/[A-Za-z0-9_.$]+")
 KEYCODES = frozenset({"KEYCODE_WAKEUP", "KEYCODE_BACK"})  # the only keys the launcher sends
 MAX_BATTLE_PRESSES, MAX_MENU_TRIES, MAX_MENU_RETRIES = 3, 4, 2
+AGENT_STOP_TIMEOUT_S = 5  # how long --restart-agent waits for the old agent to exit
+# Side-menu "Training Camp" entry: the unlocked and locked buttons score ~0.87 on each other, so
+# either one above this means the menu is open; the higher of the two says which state it is in.
+CAMP_MIN_SCORE = 0.8
+XY_LEN, REGION_LEN = 2, 4  # config tap points are [x, y]; template regions are [x0, y0, x1, y1]
 SCREEN_ERRORS = (RuntimeError, OSError, subprocess.SubprocessError)  # AdbError is a RuntimeError
 
 
@@ -107,8 +127,9 @@ def agent_running() -> bool:
     return pid_alive(AGENT_PID)
 
 
-def agent_checkpoint(cfg: dict) -> str:
+def agent_checkpoint(cfg: Config) -> str:
     """The checkpoint the agent should load: config "ckpt" if it is a valid repo checkpoint, else BC's."""
+    ckpt: str
     for ckpt in (cfg.get("ckpt", DEFAULT_CKPT), FALLBACK_CKPT):
         try:
             resolve_checkpoint_path(ckpt)
@@ -118,7 +139,7 @@ def agent_checkpoint(cfg: dict) -> str:
     raise SystemExit("no usable checkpoint: expected checkpoints/ppo/final.pt or checkpoints/bc/final.pt")
 
 
-def start_agent(cfg: dict, serial: str, dry_run: bool) -> str:
+def start_agent(cfg: Config, serial: str, *, dry_run: bool) -> str:
     """Start `live.play` detached (logging to logs/live_auto.log) and return the checkpoint it uses."""
     ckpt = agent_checkpoint(cfg)
     deck = str(cfg.get("deck", "auto"))
@@ -127,9 +148,9 @@ def start_agent(cfg: dict, serial: str, dry_run: bool) -> str:
     cmd += ["--deck", deck, "--dismiss-tutorial", "--reserve", f"{reserve:g}"] + (["--dry-run"] if dry_run else [])
     (ROOT / "logs").mkdir(exist_ok=True)
     # The child gets its own copy of the log descriptor, so this handle can be closed straight away.
-    with open(ROOT / "logs" / "live_auto.log", "a") as log:
+    with (ROOT / "logs" / "live_auto.log").open("a") as out:
         # This repo's own module under the current interpreter; every argument is validated above.
-        proc = subprocess.Popen(cmd, cwd=ROOT, stdout=log, stderr=subprocess.STDOUT, start_new_session=True)  # noqa: S603
+        proc = subprocess.Popen(cmd, cwd=ROOT, stdout=out, stderr=subprocess.STDOUT, start_new_session=True)  # noqa: S603
     AGENT_PID.write_text(str(proc.pid))  # mark it running at once, so a second click cannot start a duplicate
     return ckpt
 
@@ -141,14 +162,14 @@ def _config_error(msg: str) -> SystemExit:
     return SystemExit(f"config/launcher.json: {msg}")
 
 
-def load_config(path: Path = ROOT / "config" / "launcher.json") -> dict:
+def load_config(path: Path = ROOT / "config" / "launcher.json") -> Config:
     """Read and check config/launcher.json before anything in it reaches a file path or adb.
 
     Checked: it is an object; the activity name; tap coordinates (bounded integers); template names
     (plain names, so `templates/ui/<name>.png` cannot point elsewhere) with 4-number regions; the
     deck ("auto" or known card ids) and the elixir reserve (0-10) that are passed to the agent.
     """
-    cfg = json.loads(path.read_text())
+    cfg = json.loads(path.read_text(encoding="utf-8"))
     if not isinstance(cfg, dict):
         raise _config_error("must be a JSON object")
     if not ACTIVITY_RE.fullmatch(str(cfg.get("activity", ""))):
@@ -162,29 +183,29 @@ def load_config(path: Path = ROOT / "config" / "launcher.json") -> dict:
     return cfg
 
 
-def _check_taps(taps: dict) -> None:
+def _check_taps(taps: dict[str, Any]) -> None:
     for name, xy in taps.items():
-        if not (isinstance(xy, list) and len(xy) == 2):
+        if not (isinstance(xy, list) and len(xy) == XY_LEN):
             raise _config_error(f"tap {name!r} must be [x, y]")
         taps[name] = [screen_coord(xy[0]), screen_coord(xy[1])]
 
 
-def _check_templates(templates: dict) -> None:
+def _check_templates(templates: dict[str, Any]) -> None:
     for name, region in templates.items():
         if not TEMPLATE_NAME_RE.fullmatch(str(name)):
             raise _config_error(f"template name {name!r} must be a plain lower-case name")
-        if not (isinstance(region, list) and len(region) == 4):
+        if not (isinstance(region, list) and len(region) == REGION_LEN):
             raise _config_error(f"template {name!r} region must be [x0, y0, x1, y1]")
         templates[name] = [screen_coord(v) for v in region]
 
 
-def _check_agent_options(cfg: dict) -> None:
+def _check_agent_options(cfg: Config) -> None:
     """The deck and elixir reserve that start_agent passes on to live.play."""
     deck = str(cfg.get("deck", "auto"))
     if deck != "auto" and not all(c in CARD_IDS for c in deck.split(",")):
         raise _config_error(f"deck must be 'auto' or known card ids, got {deck!r}")
     reserve = cfg.get("reserve", 0)
-    if isinstance(reserve, bool) or not isinstance(reserve, (int, float)) or not 0 <= reserve <= 10:
+    if isinstance(reserve, bool) or not isinstance(reserve, (int, float)) or not 0 <= reserve <= MAX_ELIXIR:
         raise _config_error(f"reserve must be an elixir amount in [0, 10], got {reserve!r}")
 
 
@@ -196,9 +217,11 @@ class Launcher:
     match); otherwise it goes through the side menu to Training Camp and never presses Battle.
     """
 
-    def __init__(self, a: argparse.Namespace, cfg: dict, serial: str, cal: Calibration, matcher: Matcher, cap) -> None:
+    def __init__(
+        self, a: argparse.Namespace, cfg: Config, serial: str, cal: Calibration, matcher: Matcher, cap: Capture
+    ) -> None:
         self.a, self.cfg, self.serial, self.cal, self.m, self.cap = a, cfg, validate_serial(serial), cal, matcher, cap
-        self.ckpt = cfg.get("ckpt", "?")
+        self.ckpt: str = cfg.get("ckpt", "?")
         self.tried_camp = self.battle_presses = 0
         self.menu_tapped = False
         self.sleep = time.sleep  # replaced in tests
@@ -210,14 +233,17 @@ class Launcher:
         self.tap_xy(x, y)
 
     def tap_xy(self, x: float, y: float) -> None:
+        """Tap device pixel (x, y); rejected unless it is a plausible screen coordinate."""
         adb("shell", "input", "tap", str(screen_coord(x)), str(screen_coord(y)), serial=self.serial)
 
     def key(self, code: str) -> None:
+        """Send one of the allow-listed KEYCODES; anything else raises ValueError."""
         if code not in KEYCODES:
             raise ValueError(f"key {code!r} is not allowed")
         adb("shell", "input", "keyevent", code, serial=self.serial)
 
     def save_debug(self, img: np.ndarray, name: str) -> None:
+        """Save a screenshot as runs/<name> for the user to look at; a failed write is ignored."""
         with contextlib.suppress(cv2.error, OSError):
             cv2.imwrite(str(ROOT / "runs" / name), img)
 
@@ -227,10 +253,10 @@ class Launcher:
         if self.a.restart_agent and agent_running():
             LIVE_STOP.touch()
             t_stop = time.time()
-            while agent_running() and time.time() - t_stop < 5:
+            while agent_running() and time.time() - t_stop < AGENT_STOP_TIMEOUT_S:
                 self.sleep(0.2)
         if not agent_running():
-            self.ckpt = start_agent(self.cfg, self.serial, self.a.dry_run)
+            self.ckpt = start_agent(self.cfg, self.serial, dry_run=self.a.dry_run)
 
     def run(self) -> int:
         """Open the game and step through its screens; returns the process exit code."""
@@ -284,7 +310,7 @@ class Launcher:
         if not (scr["arena"] or scr["dialog"] or scr["hud"]):
             return False, None
         if not agent_running():
-            self.ckpt = start_agent(self.cfg, self.serial, self.a.dry_run)
+            self.ckpt = start_agent(self.cfg, self.serial, dry_run=self.a.dry_run)
         mode = " in dry-run (no taps)." if self.a.dry_run else "."
         status("in_battle", f"Match started. The agent ({self.ckpt}) is playing{mode}")
         return True, 0
@@ -315,7 +341,7 @@ class Launcher:
     def _side_menu(self, img: np.ndarray) -> tuple[bool, int | None]:
         """Side menu open: press Training Camp, or stop if it is still locked."""
         camp_on, camp_off, camp_xy = self._camp_scores(img)
-        if max(camp_on, camp_off) < 0.8:  # the two button states score ~0.87 on each other
+        if max(camp_on, camp_off) < CAMP_MIN_SCORE:
             return False, None
         self.menu_tapped = False
         if camp_off > camp_on or camp_xy is None:
@@ -403,6 +429,7 @@ def main() -> int:
         help="restart a running agent (needed after labelling new card templates)",
     )
     a = ap.parse_args()
+    logging.basicConfig(level=logging.INFO, format="[launcher] %(message)s")
     try:
         cfg = load_config()
         serial = pick_serial(a.serial or cfg.get("serial"))
@@ -411,7 +438,7 @@ def main() -> int:
         return 1
     # Only one Start match at a time: a second click must not fight the first.
     if not acquire_pidfile(LAUNCHER_PID):
-        print("[launcher] another Start match is already in progress; leaving it alone", flush=True)
+        log.info("another Start match is already in progress; leaving it alone")
         return 0
     try:
         return Launcher(a, cfg, serial, Calibration.load(), Matcher(cfg), ScreencapCapture(serial)).run()

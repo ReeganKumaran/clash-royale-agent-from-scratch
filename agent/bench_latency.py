@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import logging
 import platform
 import time
 from typing import Any
@@ -18,10 +19,12 @@ from typing import Any
 import numpy as np
 import torch
 
-from agent.common import EVAL_TEMPS, RUNS, json_out_name, load_policy, positive_int
+from agent.common import EVAL_TEMPS, RUNS, json_out_name, load_policy, log_to_stdout, positive_int
 from agent.model import N_ACTIONS, OBS_DIM
 
 WARMUP_DECISIONS = 50
+
+logger = logging.getLogger(__name__)
 
 
 def main(ckpt: str = "checkpoints/ppo/final.pt", n: int = 1000, out: str = "latency.json") -> dict[str, Any]:
@@ -65,7 +68,7 @@ def main(ckpt: str = "checkpoints/ppo/final.pt", n: int = 1000, out: str = "late
     }
     RUNS.mkdir(exist_ok=True)
     (RUNS / out).write_text(json.dumps(report, indent=1) + "\n")
-    print(report)
+    logger.info(report)
     return report
 
 
@@ -76,6 +79,7 @@ def cli() -> None:
     ap.add_argument("--n", type=positive_int, default=1000, help="decisions to time")
     ap.add_argument("--out", type=json_out_name, default="latency.json", help="file name under runs/")
     a = ap.parse_args()
+    log_to_stdout()
     try:
         main(a.ckpt, a.n, a.out)
     except ValueError as e:

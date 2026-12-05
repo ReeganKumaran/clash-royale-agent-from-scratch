@@ -10,7 +10,7 @@ from __future__ import annotations
 import time
 
 from agent.common import summarize_results
-from sim.env import CREnv
+from sim.env import CREnv, GameResult
 
 GAMES = 200
 ENVS = 50
@@ -22,7 +22,7 @@ def main() -> None:
     for deck in ("default", "random"):
         with CREnv(ENVS, WORKERS, teacher=True, enemy_deck=deck) as env:
             env.reset(seeds=range(ENVS))
-            res = []
+            res: list[GameResult] = []
             t0 = time.time()
             while len(res) < GAMES:
                 _obs, _mask, _r, _d, infos = env.step(env.teacher)

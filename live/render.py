@@ -2,25 +2,40 @@
 
 from __future__ import annotations
 
+from typing import TYPE_CHECKING
+
 import cv2
 import numpy as np
 
-from live.calibrate import Calibration
+from live.obs_builder import COLS, ROWS, TILES
 
-TILES, COLS, ROWS = 576, 18, 32
+if TYPE_CHECKING:
+    from collections.abc import Iterable
+
+    import numpy.typing as npt
+
+    from live.calibrate import Calibration
+
+INTENT_BGR = (0, 255, 255)  # yellow: the card outline, tile outline, arrow and status line
 
 
-def draw_intent(
+# The seven leading positional arguments are how tests/test_live_play.py calls this, so they stay.
+def draw_intent(  # noqa: PLR0913, PLR0917
     img: np.ndarray,
     cal: Calibration,
     action: int,
-    p: np.ndarray,
+    p: npt.NDArray[np.floating],
     card: str | None,
     conf: float,
     lat_ms: float,
+    *,
     dry: bool,
 ) -> np.ndarray:
-    """Draw the chosen action (card slot -> tile arrow) or "wait" plus latency onto ``img`` in place."""
+    """Draw the chosen action (card slot -> tile arrow) or "wait" plus latency onto ``img`` in place.
+
+    `cal` must match the resolution of `img`; `p` is the policy's [wait, slot 1-4] probabilities and
+    `conf` the probability of the chosen tile. Returns `img` itself.
+    """
     out = img
     if action > 0:
         slot, t = (action - 1) // TILES, (action - 1) % TILES
@@ -30,20 +45,20 @@ def draw_intent(
             out,
             (int(sx - cal.card_w / 2), int(sy - cal.card_h / 2)),
             (int(sx + cal.card_w / 2), int(sy + cal.card_h / 2)),
-            (0, 255, 255),
+            INTENT_BGR,
             4,
         )
         corners = [cal.tile_to_px(col + dx, row + dy) for dx, dy in ((0, 0), (1, 0), (1, 1), (0, 1))]
-        cv2.polylines(out, [np.int32(corners)], True, (0, 255, 255), 3)
+        cv2.polylines(out, [np.array(corners, np.int32)], isClosed=True, color=INTENT_BGR, thickness=3)
         tx, ty = map(int, cal.tile_center_px(col, row))
-        cv2.arrowedLine(out, (sx, int(sy - cal.card_h / 2)), (tx, ty), (0, 255, 255), 2, tipLength=0.04)
+        cv2.arrowedLine(out, (sx, int(sy - cal.card_h / 2)), (tx, ty), INTENT_BGR, 2, tipLength=0.04)
         label = f"{card} -> ({col},{row})  p_play {1 - p[0]:.2f} tile {conf:.2f}"
     else:
         label = f"wait  p_wait {p[0]:.2f}"
     label += f"  |  {lat_ms:.0f} ms  {'DRY-RUN' if dry else 'LIVE'}"
     y = out.shape[0] - 20
     cv2.putText(out, label, (10, y), cv2.FONT_HERSHEY_SIMPLEX, 0.7, (0, 0, 0), 5)
-    cv2.putText(out, label, (10, y), cv2.FONT_HERSHEY_SIMPLEX, 0.7, (0, 255, 255), 2)
+    cv2.putText(out, label, (10, y), cv2.FONT_HERSHEY_SIMPLEX, 0.7, INTENT_BGR, 2)
     return out
 
 
@@ -61,9 +76,12 @@ _TOWERS = [  # (col0, row0, col1, row1, mine?)
 MAP_BG = (234, 243, 238)  # light arena background (BGR)
 MAP_HI = (156, 81, 8)  # darkest blue for the most likely tile (#08519c)
 MY_TOWER_BGR, ENEMY_TOWER_BGR = (224, 125, 37), (71, 70, 236)
+MIN_SHOWN_PROB = 0.002  # tiles less likely than this are left unshaded
 
 
-def _dashed_rect(img: np.ndarray, p0: tuple[int, int], p1: tuple[int, int], color: tuple, dash: int = 5) -> None:
+def _dashed_rect(
+    img: np.ndarray, p0: tuple[int, int], p1: tuple[int, int], color: tuple[int, int, int], dash: int = 5
+) -> None:
     """Rectangle outline drawn as dashes (enemy towers), so mine and theirs differ by more than colour."""
     (x0, y0), (x1, y1) = p0, p1
     for x in range(x0, x1, 2 * dash):
@@ -74,12 +92,12 @@ def _dashed_rect(img: np.ndarray, p0: tuple[int, int], p1: tuple[int, int], colo
         cv2.line(img, (x1, y), (x1, min(y + dash, y1)), color, 2)
 
 
-def _draw_tile_probs(img: np.ndarray, tile_probs, cell: int) -> None:
+def _draw_tile_probs(img: np.ndarray, tile_probs: npt.ArrayLike, cell: int) -> None:
     """Shade each tile by its probability, scaled to the most likely tile."""
     pr = np.asarray(tile_probs, np.float32).reshape(ROWS, COLS)
     t = np.clip(pr / max(float(pr.max()), 1e-6), 0, 1) ** 0.6
     lo, hi = np.array(MAP_BG, np.float32), np.array(MAP_HI, np.float32)
-    for r, c in zip(*np.nonzero(pr > 0.002), strict=True):  # row/col index arrays of equal length
+    for r, c in zip(*np.nonzero(pr > MIN_SHOWN_PROB), strict=True):  # row/col index arrays of equal length
         col = (lo + (hi - lo) * t[r, c]).astype(int).tolist()
         cv2.rectangle(img, (c * cell, r * cell), ((c + 1) * cell - 1, (r + 1) * cell - 1), col, -1)
 
@@ -103,9 +121,22 @@ def _draw_arena(img: np.ndarray, cell: int) -> None:
             _dashed_rect(img, p0, p1, ENEMY_TOWER_BGR)
 
 
-def render_map(tile_probs=None, chosen: tuple[int, int] | None = None, enemies=(), cell: int = 14) -> np.ndarray:
+def render_map(
+    tile_probs: npt.ArrayLike | None = None,
+    chosen: tuple[int, int] | None = None,
+    enemies: Iterable[tuple[float, float]] = (),
+    cell: int = 14,
+) -> np.ndarray:
     """Placement map as an image: 18x32 tiles, darker blue = more likely tile for the shown card.
-    Colours are scaled to the most likely tile. Top = enemy side; enemy towers have dashed outlines."""
+
+    Colours are scaled to the most likely tile. Top = enemy side; enemy towers have dashed outlines.
+
+    Args:
+        tile_probs: TILES probabilities in row-major order (row * COLS + col), or None for an empty map.
+        chosen: (col, row) of the tile the agent picked, outlined in black and yellow.
+        enemies: (x, y) tile coordinates of the enemy troops the agent currently sees.
+        cell: Side of one tile in pixels; the image is (ROWS * cell, COLS * cell, 3) BGR.
+    """
     img = np.full((ROWS * cell, COLS * cell, 3), MAP_BG, np.uint8)
     if tile_probs is not None:
         _draw_tile_probs(img, tile_probs, cell)

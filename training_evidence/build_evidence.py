@@ -1,6 +1,7 @@
 #!/usr/bin/env python
-"""Rebuild training_evidence/manifest.json and the chart PNGs from the repo's own logs,
-metrics and checkpoints. Reads everything else in the repo, writes only inside training_evidence/.
+"""Rebuild training_evidence/manifest.json and the chart PNGs from the repo's own logs and checkpoints.
+
+Reads logs, metrics and checkpoints from anywhere in the repo; writes only inside training_evidence/.
 
     .venv/bin/python training_evidence/build_evidence.py      # run from the repo root
 """
@@ -11,8 +12,10 @@ import datetime
 import hashlib
 import json
 import sys
+import textwrap
 import zipfile
 from pathlib import Path
+from typing import TYPE_CHECKING, Any
 
 import numpy as np
 import torch
@@ -31,6 +34,14 @@ from agent.model import Policy, param_count  # noqa: E402
 
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt  # noqa: E402
+
+if TYPE_CHECKING:
+    from collections.abc import Sequence
+
+    from matplotlib.figure import Figure
+
+    type StateDict = dict[str, torch.Tensor]
+    type Row = dict[str, Any]  # one line of runs/metrics.jsonl, or one manifest entry
 
 # ------------------------------------------------------------------ helpers
 BLUE, ORANGE, AQUA = "#257de0", "#f47230", "#00b894"
@@ -59,16 +70,38 @@ plt.rcParams.update(
     }
 )
 
+DATASET = "data/bc_20000.npz"
+BC_FINAL, PPO_FINAL = "checkpoints/bc/final.pt", "checkpoints/ppo/final.pt"
+FINGERPRINT_SEEDS = 6  # fresh Policies built with seeds 0..5 are compared with the imitation model
+EVAL_GAMES_PER_EPOCH = 200  # games behind each per-epoch win rate in runs/metrics.jsonl
+METRICS_SOURCE = "Source: runs/metrics.jsonl (written by agent/train_bc.py and agent/train_ppo.py during training)."
+# Parts of the network, each with the state-dict name prefixes that belong to it.
+WEIGHT_GROUPS = [
+    (
+        "Embeddings (cards, sides, slots, tiles)",
+        ("type_emb.", "card_emb.", "side_emb.", "slot_emb.", "tok_type.", "cls", "tile_pos"),
+    ),
+    ("Input layers", ("unit_in.", "afford_in.", "state_in.")),
+    ("Transformer layer 1", ("encoder.layers.0.",)),
+    ("Transformer layer 2", ("encoder.layers.1.",)),
+    ("Transformer layer 3", ("encoder.layers.2.",)),
+    ("Card / wait head (+ final norm)", ("norm.", "wait_head.", "card_query.")),
+    ("Tile head", ("tile_ctx.", "tile_attn.", "tile_norm.", "tile_out.")),
+    ("Value head", ("value_head.",)),
+]
+
 
 def sha256(path: Path) -> str:
+    """SHA-256 of a file as hex, read in 1 MB blocks."""
     h = hashlib.sha256()
-    with open(path, "rb") as f:
+    with path.open("rb") as f:
         for block in iter(lambda: f.read(1 << 20), b""):
             h.update(block)
     return h.hexdigest()
 
 
-def file_entry(rel: str) -> dict:
+def file_entry(rel: str) -> Row:
+    """Manifest entry of a repo file: path, size, local modification time and SHA-256."""
     p = ROOT / rel
     st = p.stat()
     return {
@@ -79,13 +112,14 @@ def file_entry(rel: str) -> dict:
     }
 
 
-def load_sd(rel: str):
+def load_sd(rel: str) -> tuple[StateDict, dict[str, Any]]:
     """(state dict, meta) of a repo checkpoint, via the safe weights-only loader."""
     ck = load_checkpoint(ROOT / rel)
     return ck["model"], ck.get("meta", {})
 
 
-def flat(sd, keys):
+def flat(sd: StateDict, keys: Sequence[str]) -> torch.Tensor:
+    """All tensors of a state dict, in `keys` order, as one flat float vector."""
     return torch.cat([sd[k].flatten().float() for k in keys])
 
 
@@ -94,9 +128,8 @@ def wilson(p: float, n: int) -> tuple[float, float]:
     return common_wilson(round(p * n), n)
 
 
-def finish(fig, name: str, caption: str):
-    import textwrap
-
+def finish(fig: Figure, name: str, caption: str) -> None:
+    """Add the caption under the figure, save it as charts/<name> and close it."""
     fig.text(
         0.012,
         0.015,
@@ -112,14 +145,11 @@ def finish(fig, name: str, caption: str):
     print("wrote", (CHARTS / name).relative_to(ROOT))
 
 
-def main() -> None:
-    """Rebuild manifest.json and the charts (needs the training machine's data/ and per-epoch checkpoints)."""
-    CHARTS.mkdir(exist_ok=True)
-    # ------------------------------------------------------------------ manifest
-    print("hashing files (the dataset is 1.5 GB, this takes a few seconds)...")
-    ds = file_entry("data/bc_20000.npz")
+def dataset_entry() -> Row:
+    """Manifest entry of the imitation dataset, with each array's shape and the play / wait counts."""
+    ds = file_entry(DATASET)
     arrays = []
-    with zipfile.ZipFile(ROOT / "data/bc_20000.npz") as z:  # read .npy headers only, no array is loaded
+    with zipfile.ZipFile(ROOT / DATASET) as z:  # read .npy headers only, no array is loaded
         for info in z.infolist():
             with z.open(info) as f:
                 ver = npformat.read_magic(f)
@@ -129,78 +159,71 @@ def main() -> None:
             arrays.append(
                 {"name": info.filename[:-4], "shape": list(shape), "dtype": str(dtype), "bytes": info.file_size}
             )
-    act = np.load(ROOT / "data/bc_20000.npz")["act"]  # 11 MB; the only array read in full
+    act = np.load(ROOT / DATASET, allow_pickle=False)["act"]  # 11 MB; the only array read in full
     ds.update(arrays=arrays, samples=len(act), card_plays=int((act > 0).sum()), wait_samples=int((act == 0).sum()))
+    return ds
 
+
+def checkpoint_entries() -> tuple[dict[str, StateDict], list[Row]]:
+    """Load every checkpoints/*/*.pt; returns (state dicts by path, manifest entries).
+
+    Each final.pt entry also lists the per-epoch checkpoints in its folder with identical weights.
+    """
     ck_paths = sorted(str(p.relative_to(ROOT)) for p in (ROOT / "checkpoints").glob("*/*.pt"))
-    sds, checkpoints = {}, []
+    sds: dict[str, StateDict] = {}
+    checkpoints: list[Row] = []
     for rel in ck_paths:
         sd, meta = load_sd(rel)
         sds[rel] = sd
         e = file_entry(rel)
         e.update(meta=meta, tensors=len(sd), parameters=int(sum(v.numel() for v in sd.values())))
         checkpoints.append(e)
-    KEYS = sorted(sds["checkpoints/bc/final.pt"])
-
-    def same(a, b):
-        return all(torch.equal(sds[a][k], sds[b][k]) for k in KEYS)
-
+    keys = sorted(sds[BC_FINAL])
     for e in checkpoints:
         if e["path"].endswith("final.pt"):
             folder = e["path"].rsplit("/", 1)[0]
             e["weights_identical_to"] = [
-                p for p in ck_paths if p.startswith(folder) and p != e["path"] and same(e["path"], p)
+                p
+                for p in ck_paths
+                if p.startswith(folder)
+                and p != e["path"]
+                and all(torch.equal(sds[e["path"]][k], sds[p][k]) for k in keys)
             ]
+    return sds, checkpoints
 
-    logs = [
-        file_entry(r)
-        for r in (
-            "logs/train_bc.log",
-            "logs/train_ppo.log",
-            "logs/final_eval.log",
-            "runs/metrics.jsonl",
-            "runs/final_eval.json",
-        )
-    ]
 
-    # weight checks ---------------------------------------------------------------
-    bc, ppo = sds["checkpoints/bc/final.pt"], sds["checkpoints/ppo/final.pt"]
+def seed_fingerprint(bc: StateDict, ppo: StateDict, keys: list[str]) -> tuple[list[Row], dict[int, StateDict]]:
+    """Distance from fresh random Policies (one per seed) to the trained models.
+
+    Returns (one row per seed, the fresh state dicts by seed).
+    """
     fingerprint = []
     inits = {}
-    for seed in range(6):
+    for seed in range(FINGERPRINT_SEEDS):
         torch.manual_seed(seed)
         m = Policy()
         inits[seed] = m.state_dict()
-        i, c = flat(inits[seed], KEYS), flat(bc, KEYS)
+        i, c = flat(inits[seed], keys), flat(bc, keys)
         corr = float(np.corrcoef(i.numpy(), c.numpy())[0, 1])
         fingerprint.append(
             {
                 "seed": seed,
                 "l2_init_to_bc_final": round(float(torch.norm(c - i)), 3),
-                "l2_init_to_ppo_final": round(float(torch.norm(flat(ppo, KEYS) - i)), 3),
+                "l2_init_to_ppo_final": round(float(torch.norm(flat(ppo, keys) - i)), 3),
                 "correlation_with_bc_final": round(corr, 4),
                 "init_l2_norm": round(float(torch.norm(i)), 3),
             }
         )
-    init0 = inits[0]
-    GROUPS = [
-        (
-            "Embeddings (cards, sides, slots, tiles)",
-            ("type_emb.", "card_emb.", "side_emb.", "slot_emb.", "tok_type.", "cls", "tile_pos"),
-        ),
-        ("Input layers", ("unit_in.", "afford_in.", "state_in.")),
-        ("Transformer layer 1", ("encoder.layers.0.",)),
-        ("Transformer layer 2", ("encoder.layers.1.",)),
-        ("Transformer layer 3", ("encoder.layers.2.",)),
-        ("Card / wait head (+ final norm)", ("norm.", "wait_head.", "card_query.")),
-        ("Tile head", ("tile_ctx.", "tile_attn.", "tile_norm.", "tile_out.")),
-        ("Value head", ("value_head.",)),
-    ]
-    assigned = {k: [g for g, pre in GROUPS if any(k == p or k.startswith(p) for p in pre)] for k in KEYS}
+    return fingerprint, inits
+
+
+def group_changes(init0: StateDict, bc: StateDict, ppo: StateDict, keys: list[str]) -> list[Row]:
+    """Relative weight change per part of the network: seed-0 init to imitation, imitation to PPO."""
+    assigned = {k: [g for g, pre in WEIGHT_GROUPS if any(k == p or k.startswith(p) for p in pre)] for k in keys}
     assert all(len(v) == 1 for v in assigned.values()), [k for k, v in assigned.items() if len(v) != 1]
     groups = []
-    for g, _ in GROUPS:
-        ks = [k for k in KEYS if assigned[k] == [g]]
+    for g, _ in WEIGHT_GROUPS:
+        ks = [k for k in keys if assigned[k] == [g]]
         i, b, p = flat(init0, ks), flat(bc, ks), flat(ppo, ks)
         groups.append(
             {
@@ -210,22 +233,36 @@ def main() -> None:
                 "bc_to_ppo_pct": round(100 * float(torch.norm(p - b) / torch.norm(b)), 3),
             }
         )
+    return groups
+
+
+def weight_checks(sds: dict[str, StateDict]) -> dict[str, Any]:
+    """The manifest's "weight_checks" block: how the shipped weights relate to a random start."""
+    bc, ppo = sds[BC_FINAL], sds[PPO_FINAL]
+    keys = sorted(bc)
+    fingerprint, inits = seed_fingerprint(bc, ppo, keys)
+    init0 = inits[0]
+    groups = group_changes(init0, bc, ppo, keys)
     ppo1 = sds["checkpoints/ppo/epoch01.pt"]
-    vh = [k for k in KEYS if k.startswith("value_head.")]
-    weight_checks = {
+    vh = [k for k in keys if k.startswith("value_head.")]
+    return {
         "fresh_policy_parameters": param_count(Policy()),
         "value_head_parameters": int(sum(bc[k].numel() for k in vh)),
-        "l2_between_fresh_inits_seed1_seed2": round(float(torch.norm(flat(inits[1], KEYS) - flat(inits[2], KEYS))), 3),
+        "l2_between_fresh_inits_seed1_seed2": round(float(torch.norm(flat(inits[1], keys) - flat(inits[2], keys))), 3),
         "value_head_bit_identical_seed0_init_vs_bc_final": bool(all(torch.equal(bc[k], init0[k]) for k in vh)),
-        "parameters_differing_seed0_init_vs_bc_final": int(sum(int((bc[k] != init0[k]).sum()) for k in KEYS)),
+        "parameters_differing_seed0_init_vs_bc_final": int(sum(int((bc[k] != init0[k]).sum()) for k in keys)),
         "init_note": "init = torch.manual_seed(s); Policy() on CPU. "
         "train_bc.py calls torch.manual_seed(0) before Policy(). "
         "The epoch-0 weights were not saved, so seed 0 is a reconstruction of the starting point, not a saved file.",
         "seed_fingerprint": fingerprint,
         "per_group_relative_change": groups,
-        "l2_bc_final_to_ppo_final": round(float(torch.norm(flat(ppo, KEYS) - flat(bc, KEYS))), 3),
-        "tensors_changed_in_ppo_epoch01_vs_bc_final": [k for k in KEYS if not torch.equal(ppo1[k], bc[k])],
+        "l2_bc_final_to_ppo_final": round(float(torch.norm(flat(ppo, keys) - flat(bc, keys))), 3),
+        "tensors_changed_in_ppo_epoch01_vs_bc_final": [k for k in keys if not torch.equal(ppo1[k], bc[k])],
     }
+
+
+def write_manifest(ds: Row, checkpoints: list[Row], logs: list[Row], checks: dict[str, Any]) -> None:
+    """Write manifest.json and the readable file table that is pasted into EVIDENCE.md."""
     manifest = {
         "generated": datetime.datetime.now().astimezone().isoformat(timespec="seconds"),
         "note": "Paths are relative to the repo root. mtime is local time. SHA-256 of the full file. "
@@ -234,7 +271,7 @@ def main() -> None:
         "dataset": ds,
         "checkpoints": checkpoints,
         "logs": logs,
-        "weight_checks": weight_checks,
+        "weight_checks": checks,
     }
     (OUT / "manifest.json").write_text(json.dumps(manifest, indent=1) + "\n")
     print("wrote training_evidence/manifest.json")
@@ -244,21 +281,15 @@ def main() -> None:
         "| File | Bytes | Modified (local) | SHA-256 (first 16 hex; full value in manifest.json) |",
         "|---|---:|---|---|",
     ]
-    for e in [ds, *checkpoints, *logs]:
-        rows.append(
-            f"| `{e['path']}` | {e['size_bytes']:,} | {e['mtime'][:19].replace('T', ' ')} | `{e['sha256'][:16]}` |"
-        )
+    rows += [
+        f"| `{e['path']}` | {e['size_bytes']:,} | {e['mtime'][:19].replace('T', ' ')} | `{e['sha256'][:16]}` |"
+        for e in [ds, *checkpoints, *logs]
+    ]
     (OUT / "manifest_table.md").write_text("\n".join(rows) + "\n")
 
-    # ------------------------------------------------------------------ charts
-    with open(ROOT / "runs/metrics.jsonl") as f:
-        M = [json.loads(line) for line in f]
-    FE = json.loads((ROOT / "runs/final_eval.json").read_text())
-    bc_rows = [r for r in M if r["phase"] == "bc"]
-    ppo_rows = [r for r in M if r["phase"].startswith("ppo")]
-    SRC = "Source: runs/metrics.jsonl (written by agent/train_bc.py and agent/train_ppo.py during training)."
 
-    # 1. imitation training ---------------------------------------------------------
+def chart_imitation(bc_rows: list[Row]) -> None:
+    """Chart 1: imitation loss and validation accuracy per epoch."""
     tr = [r for r in bc_rows if r["epoch"] >= 1]
     ep = [r["epoch"] for r in tr]
     fig, (a1, a2) = plt.subplots(1, 2, figsize=(13, 6.6))
@@ -341,11 +372,12 @@ def main() -> None:
         "01_imitation_training.png",
         "Validation set: 20,000 samples held out from the 1,376,485 in data/bc_20000.npz. Epoch 0 (random init) has no "
         "loss logged, so the lines start at epoch 1.\n"
-        "The run was stopped after epoch 5; epoch 4 was kept as the imitation model. " + SRC,
+        "The run was stopped after epoch 5; epoch 4 was kept as the imitation model. " + METRICS_SOURCE,
     )
 
-    # 2. win rate by epoch -----------------------------------------------------------
-    N_EVAL = 200
+
+def chart_win_rate(bc_rows: list[Row], ppo_rows: list[Row], final_eval: dict[str, float]) -> None:
+    """Chart 2: per-epoch win rate with Wilson intervals, and the 1,000-game results as dashed lines."""
     fig, ax = plt.subplots(figsize=(13, 6.9))
     fig.subplots_adjust(left=0.07, right=0.975, top=0.86, bottom=0.26)
     fig.suptitle(
@@ -360,7 +392,7 @@ def main() -> None:
     # xb/xp are derived one-to-one from bc_rows/ppo_rows, so the lengths always match.
     pts = [(x, r) for x, r in zip(xb, bc_rows, strict=True)] + [(x, r) for x, r in zip(xp, ppo_rows, strict=True)]
     for x, r in pts:
-        lo, hi = wilson(r["win_rate"], N_EVAL)
+        lo, hi = wilson(r["win_rate"], EVAL_GAMES_PER_EPOCH)
         ax.plot([x, x], [100 * lo, 100 * hi], color=MUTED, lw=1.5, zorder=1)
     ax.plot(xb, [100 * r["win_rate"] for r in bc_rows], color=MUTED, lw=2, zorder=2)
     ax.plot(xp, [100 * r["win_rate"] for r in ppo_rows], color=MUTED, lw=2, zorder=2)
@@ -384,7 +416,7 @@ def main() -> None:
             label=label,
             clip_on=False,
         )
-    k_bc, k_ppo = 100 * FE["bc_epoch4|default"], 100 * FE["ppo_final|default"]
+    k_bc, k_ppo = 100 * final_eval["bc_epoch4|default"], 100 * final_eval["ppo_final|default"]
     ax.plot([0.5, 5.5], [k_bc, k_bc], color=INK, lw=1.8, ls=(0, (5, 3)), zorder=2)
     ax.plot([7.5, 21.5], [k_ppo, k_ppo], color=INK, lw=1.8, ls=(0, (5, 3)), zorder=2)
     ax.text(1.3, 25, f"Dashed line: 1,000-game result,\nimitation model: {k_bc:.1f}%", fontsize=12.5, va="top")
@@ -435,7 +467,9 @@ def main() -> None:
         "final model scored 61.0% on these 200 games but 51.7% over 1,000.",
     )
 
-    # 3. PPO KL + entropy -------------------------------------------------------------
+
+def chart_ppo_kl_entropy(ppo_rows: list[Row]) -> None:
+    """Chart 3: KL distance from the imitation model and policy entropy per PPO epoch."""
     pe = [r["epoch"] for r in ppo_rows]
     fig, (a1, a2) = plt.subplots(1, 2, figsize=(13, 6.6))
     fig.subplots_adjust(left=0.08, right=0.975, top=0.84, bottom=0.2, wspace=0.24)
@@ -492,7 +526,9 @@ def main() -> None:
         "deliberately kept close to the imitation model.",
     )
 
-    # 4. weights changed ---------------------------------------------------------------
+
+def chart_weights_changed(groups: list[Row]) -> None:
+    """Chart 4: relative weight change per part of the network, for each training stage."""
     names = [
         "Embeddings",
         "Input layers",
@@ -539,7 +575,10 @@ def main() -> None:
         "not saved, so the left panel is a reconstruction.",
     )
 
-    # 5. seed fingerprint ----------------------------------------------------------------
+
+def chart_init_fingerprint(checks: dict[str, Any]) -> None:
+    """Chart 5: L2 distance from the imitation model to fresh Policies built with different seeds."""
+    fingerprint = checks["seed_fingerprint"]
     fig, ax = plt.subplots(figsize=(13, 6.6))
     fig.subplots_adjust(left=0.08, right=0.975, top=0.83, bottom=0.26)
     fig.suptitle(
@@ -568,11 +607,42 @@ def main() -> None:
         f"about {fingerprint[0]['init_l2_norm']:.0f}. Built with seed 0 it is "
         f"{vals[0]:.1f} away from our trained model; built with any other seed tried it is {min(vals[1:]):.0f} to "
         f"{max(vals[1:]):.0f} away (two fresh models, seeds 1 and 2, are "
-        f"{weight_checks['l2_between_fresh_inits_seed1_seed2']:.0f} apart). The "
-        f"{weight_checks['value_head_parameters']:,} value-head weights, which imitation does not train, are "
+        f"{checks['l2_between_fresh_inits_seed1_seed2']:.0f} apart). The "
+        f"{checks['value_head_parameters']:,} value-head weights, which imitation does not train, are "
         "bit-identical to the seed-0 start. The epoch-0 weights were not saved as a file.",
     )
-    print(json.dumps(weight_checks, indent=1))
+
+
+def main() -> None:
+    """Rebuild manifest.json and the charts (needs the training machine's data/ and per-epoch checkpoints)."""
+    CHARTS.mkdir(exist_ok=True)
+    print("hashing files (the dataset is 1.5 GB, this takes a few seconds)...")
+    ds = dataset_entry()
+    sds, checkpoints = checkpoint_entries()
+    logs = [
+        file_entry(r)
+        for r in (
+            "logs/train_bc.log",
+            "logs/train_ppo.log",
+            "logs/final_eval.log",
+            "runs/metrics.jsonl",
+            "runs/final_eval.json",
+        )
+    ]
+    checks = weight_checks(sds)
+    write_manifest(ds, checkpoints, logs, checks)
+
+    with (ROOT / "runs/metrics.jsonl").open() as f:
+        metrics = [json.loads(line) for line in f]
+    final_eval = json.loads((ROOT / "runs/final_eval.json").read_text())
+    bc_rows = [r for r in metrics if r["phase"] == "bc"]
+    ppo_rows = [r for r in metrics if r["phase"].startswith("ppo")]
+    chart_imitation(bc_rows)
+    chart_win_rate(bc_rows, ppo_rows, final_eval)
+    chart_ppo_kl_entropy(ppo_rows)
+    chart_weights_changed(checks["per_group_relative_change"])
+    chart_init_fingerprint(checks)
+    print(json.dumps(checks, indent=1))
 
 
 if __name__ == "__main__":

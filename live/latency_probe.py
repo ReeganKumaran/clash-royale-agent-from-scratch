@@ -1,18 +1,33 @@
-"""Measure end-to-end visual latency: issue a screen change over adb (open/close the
-notification shade) and time until the captured frame reflects it. Includes the adb
-command, device render, encode/transfer and decode. Also reports stream fps during motion."""
+"""Measure end-to-end visual latency from a screen change to the frame that shows it.
+
+A change is issued over adb (open/close the notification shade) and timed until the captured
+frame reflects it, so the figure includes the adb command, device render, encode/transfer and
+decode.
+"""
+
+from __future__ import annotations
 
 import argparse
 import subprocess
 import time
+from typing import TYPE_CHECKING
 
 import numpy as np
 
 from agent.common import positive_int
 from live.device import ADB, open_capture, pick_serial
 
+if TYPE_CHECKING:
+    import numpy.typing as npt
 
-def small(im: np.ndarray) -> np.ndarray:
+    from live.device import Frame
+
+CHANGE_TIMEOUT_S = 5  # give up on one open/close if the frame has not changed by then
+# Mean absolute difference (0..255 scale, on the 1/8-scale copy) that counts as "the shade moved".
+CHANGE_MEAN_ABS_DIFF = 6
+
+
+def small(im: Frame) -> npt.NDArray[np.int16]:
     """Cheap 1/8-scale signed copy, so frame differences don't wrap around uint8."""
     return im[::8, ::8].astype(np.int16)
 
@@ -27,6 +42,7 @@ def main() -> None:
     serial = pick_serial(a.serial)  # validated adb serial
     cap = open_capture(serial, a.capture)
     sh = subprocess.Popen([ADB, "-s", serial, "shell"], stdin=subprocess.PIPE, text=True, bufsize=1)  # noqa: S603 - fixed adb binary
+    assert sh.stdin is not None  # opened as a pipe just above
     res: list[float] = []
     try:
         for i in range(a.n):
@@ -36,8 +52,8 @@ def main() -> None:
             t0 = time.time()
             sh.stdin.write(f"cmd statusbar {cmd}\n")
             sh.stdin.flush()
-            while time.time() - t0 < 5:
-                if np.abs(small(cap.grab()) - ref).mean() > 6:
+            while time.time() - t0 < CHANGE_TIMEOUT_S:
+                if np.abs(small(cap.grab()) - ref).mean() > CHANGE_MEAN_ABS_DIFF:
                     res.append((time.time() - t0) * 1000)
                     break
                 if cap.name == "scrcpy":

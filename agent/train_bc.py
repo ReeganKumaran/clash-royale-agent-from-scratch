@@ -13,17 +13,19 @@
 from __future__ import annotations
 
 import argparse
+import logging
 import time
-from pathlib import Path
+from typing import TYPE_CHECKING, Any
 
 import numpy as np
 import torch
-import torch.nn.functional as F
+from torch.nn import functional
 
 from agent.common import (
     ROOT,
     evaluate,
     log_metrics,
+    log_to_stdout,
     positive_float,
     positive_int,
     run_dir,
@@ -32,6 +34,11 @@ from agent.common import (
 )
 from agent.model import COLS, N_ACTIONS, TILES, Policy, device, param_count
 from sim.env import CREnv
+
+if TYPE_CHECKING:
+    from pathlib import Path
+
+logger = logging.getLogger(__name__)
 
 DATA = ROOT / "data"
 DECK_SEED_BASE = 50_000_000  # teacher-game seeds: deck 1 uses 50M.., deck 2 uses 100M..
@@ -47,7 +54,10 @@ def generate(games: int, keep_wait: float, envs: int, workers: int, out: Path) -
     by 1/keep_wait so the imitation loss stays unbiased.
     """
     rng = np.random.default_rng(0)
-    obs_l, mask_l, act_l, w_l = [], [], [], []
+    obs_l: list[np.ndarray] = []
+    mask_l: list[np.ndarray] = []
+    act_l: list[np.ndarray] = []
+    w_l: list[np.ndarray] = []
     done_games, t0 = 0, time.time()
     for deck, g in (("default", games // 2), ("random", games - games // 2)):
         if g == 0:  # e.g. --games 1: every game uses the random deck
@@ -67,17 +77,17 @@ def generate(games: int, keep_wait: float, envs: int, workers: int, out: Path) -
                 obs, mask, _, done, _ = env.step(t)
                 finished += int(done.sum())
             done_games += finished
-            print(f"  [{deck}] {finished} games, {time.time() - t0:.0f}s", flush=True)
-    data = {
+            logger.info(f"  [{deck}] {finished} games, {time.time() - t0:.0f}s")
+    data: dict[str, np.ndarray] = {
         "obs": np.concatenate(obs_l),
         "mask": np.concatenate(mask_l),
         "act": np.concatenate(act_l),
         "w": np.concatenate(w_l),
     }
     out.parent.mkdir(exist_ok=True)
-    np.savez(out, **data)
+    np.savez(out, obs=data["obs"], mask=data["mask"], act=data["act"], w=data["w"])
     shown = out.relative_to(ROOT) if out.is_relative_to(ROOT) else out.name  # never log a home-directory path
-    print(
+    logger.info(
         f"dataset: {len(data['act']):,} samples ({(data['act'] > 0).sum():,} plays) from {done_games} games -> {shown}"
     )
     return data
@@ -95,14 +105,14 @@ def bc_loss(
     slot = torch.where(play, (act - 1) // TILES, torch.zeros_like(act))
     tile = torch.where(play, (act - 1) % TILES, torch.zeros_like(act))
     gate_t = torch.where(play, slot + 1, torch.zeros_like(act))
-    lg = F.log_softmax(gate.float(), 1)
+    lg = functional.log_softmax(gate.float(), 1)
     gate_nll = -lg.gather(1, gate_t[:, None])[:, 0]
     loss_gate = (gate_nll * w).sum() / w.sum()
     stats = {"gate_acc": ((gate.argmax(1) == gate_t).float() * w).sum().item() / w.sum().item()}
     if play.any():
         tl = policy.tile_logits({k: (v[play] if torch.is_tensor(v) else v) for k, v in ctx.items()}, slot[play])
         tile_t = tile[play]
-        loss_tile = F.cross_entropy(tl.float(), tile_t)
+        loss_tile = functional.cross_entropy(tl.float(), tile_t)
         pred = tl.argmax(1)
         near = ((pred % COLS - tile_t % COLS).abs() <= 1) & ((pred // COLS - tile_t // COLS).abs() <= 1)
         stats.update(tile_acc=(pred == tile_t).float().mean().item(), tile_within1=near.float().mean().item())
@@ -115,7 +125,7 @@ Batch = tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]
 
 
 def _keep_wait(value: str) -> float:
-    """argparse type for --keep-wait: in (0, 1], because kept wait steps are re-weighted by 1/keep_wait."""
+    """Argparse type for --keep-wait: in (0, 1], because kept wait steps are re-weighted by 1/keep_wait."""
     x = positive_float(value)
     if x > 1:
         raise argparse.ArgumentTypeError(f"must be in (0, 1], got {value}")
@@ -142,11 +152,11 @@ def load_or_generate(a: argparse.Namespace) -> dict[str, np.ndarray]:
     """Teacher data from data/bc_<games>.npz, generating it first if missing (or with --regen)."""
     path = DATA / f"bc_{a.games}.npz"
     if path.exists() and not a.regen:
-        with np.load(path) as d:
+        with np.load(path, allow_pickle=False) as d:
             data = {k: d[k] for k in d.files}
-        print(f"loaded {path}: {len(data['act']):,} samples")
+        logger.info(f"loaded {path}: {len(data['act']):,} samples")
         return data
-    print(f"generating BC data from {a.games} teacher games…")
+    logger.info(f"generating BC data from {a.games} teacher games…")
     return generate(a.games, a.keep_wait, a.envs, a.workers, path)
 
 
@@ -178,7 +188,7 @@ def train_epoch(
     for idx in batches:
         loss, lg_, lt_, _ = bc_loss(policy, *make_batch(data, idx, dev))
         opt.zero_grad(set_to_none=True)
-        loss.backward()
+        loss.backward()  # type: ignore[no-untyped-call]  # torch ships Tensor.backward unannotated
         torch.nn.utils.clip_grad_norm_(policy.parameters(), GRAD_CLIP_NORM)
         opt.step()
         sched.step()
@@ -204,19 +214,20 @@ def validate(policy: Policy, data: dict[str, np.ndarray], val_idx: np.ndarray, d
     return {"val_loss": float(np.mean([v[0].item() for v in vs])), **{f"val_{k}": v for k, v in stats.items()}}
 
 
-def _print_epoch(row: dict) -> None:
-    print(
+def _log_epoch(row: dict[str, Any]) -> None:
+    """One progress line per epoch: losses, validation accuracy and the evaluation result."""
+    logger.info(
         f"epoch {row['epoch']}: loss {row['loss']:.3f} (gate {row['loss_gate']:.3f} tile {row['loss_tile']:.3f}) "
         f"val {row['val_loss']:.3f} gate_acc {row['val_gate_acc']:.3f} tile_acc {row['val_tile_acc']:.3f} "
         f"within1 {row['val_tile_within1']:.3f} | win {row['win_rate']:.1%} draw {row['draw_rate']:.1%} "
-        f"cards/game {row['cards_per_game']:.1f} | {row['train_sec']:.0f}s",
-        flush=True,
+        f"cards/game {row['cards_per_game']:.1f} | {row['train_sec']:.0f}s"
     )
 
 
 def main() -> None:
     """Generate (or load) teacher data, then train a randomly initialised Policy by imitation."""
     a = _build_arg_parser().parse_args()
+    log_to_stdout()
     out_dir = run_dir(a.run)
     torch.manual_seed(0)  # the random init every result is measured from
     data = load_or_generate(a)
@@ -224,7 +235,7 @@ def main() -> None:
     val_idx, tr_idx = split_indices(len(data["act"]))
 
     policy = Policy().to(dev)
-    print(f"Policy params: {param_count(policy):,} (random init), device={dev}")
+    logger.info(f"Policy params: {param_count(policy):,} (random init), device={dev}")
     opt = torch.optim.AdamW(policy.parameters(), lr=a.lr, weight_decay=0.01)
     steps_per_epoch = len(tr_idx) // a.batch
     if steps_per_epoch < 1:
@@ -233,7 +244,7 @@ def main() -> None:
 
     ev = evaluate(policy, a.eval_games, workers=a.workers)
     log_metrics({"run": a.run, "phase": "bc", "epoch": 0, "loss": None, **ev})
-    print(f"epoch 0 (random init): win {ev['win_rate']:.1%}  cards/game {ev['cards_per_game']:.1f}")
+    logger.info(f"epoch 0 (random init): win {ev['win_rate']:.1%}  cards/game {ev['cards_per_game']:.1f}")
 
     rng = np.random.default_rng(1)
     for ep in range(1, a.epochs + 1):
@@ -249,7 +260,7 @@ def main() -> None:
         row = {"run": a.run, "phase": "bc", "epoch": ep, **losses, **val, "train_sec": train_time}
         row |= {"ckpt": str(ckpt.relative_to(ROOT)), **ev}
         log_metrics(row)
-        _print_epoch(row)
+        _log_epoch(row)
     save_ckpt(policy, out_dir / "final.pt", {"phase": "bc", "epoch": a.epochs})
 
 

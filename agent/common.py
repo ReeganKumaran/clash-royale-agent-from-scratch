@@ -4,19 +4,27 @@ from __future__ import annotations
 
 import argparse
 import json
+import logging
 import math
 import re
+import sys
 import time
+from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 import numpy as np
 import torch
 
+# The module, not its names: `model.device` is looked up when called, so a test can replace it.
+from agent import model
 from sim.env import COLS, ROWS, TILES, CREnv
 
 if TYPE_CHECKING:
-    from agent.model import Policy
+    from collections.abc import Mapping, Sequence
+
+    from agent.model import DecodeTemps, Policy
+    from sim.env import GameResult
 
 ROOT = Path(__file__).resolve().parent.parent
 RUNS = ROOT / "runs"
@@ -29,7 +37,7 @@ EVAL_SEED0 = 10_000_000  # validation seeds
 TEST_SEED0 = 5_000_000  # test seeds: never used in training or in per-epoch evaluation
 
 # Evaluation decoding: near-greedy play/wait (temperature 0.1); card and tile choice sharpened too.
-EVAL_TEMPS = {"wait_temp": 0.1, "card_temp": 0.3, "tile_temp": 0.3}
+EVAL_TEMPS: DecodeTemps = {"wait_temp": 0.1, "card_temp": 0.3, "tile_temp": 0.3}
 
 # Architecture keys a checkpoint may set, with inclusive bounds; anything else is rejected.
 CONFIG_INT_BOUNDS = {"d": (8, 1024), "layers": (1, 12), "heads": (1, 16), "ff": (8, 8192)}
@@ -47,14 +55,14 @@ class CheckpointError(ValueError):
 
 # --------------------------------------------------------------------------- CLI argument types
 def run_name(value: str) -> str:
-    """argparse type for --run: a plain folder name, so checkpoints cannot be written outside checkpoints/."""
+    """Argparse type for --run: a plain folder name, so checkpoints cannot be written outside checkpoints/."""
     if not RUN_NAME_RE.fullmatch(value):
         raise argparse.ArgumentTypeError(f"run name must match {RUN_NAME_RE.pattern} (letters, digits, - and _)")
     return value
 
 
 def positive_int(value: str) -> int:
-    """argparse type: an integer >= 1."""
+    """Argparse type: an integer >= 1."""
     try:
         n = int(value)
     except ValueError as e:
@@ -65,7 +73,7 @@ def positive_int(value: str) -> int:
 
 
 def non_negative_int(value: str) -> int:
-    """argparse type: an integer >= 0."""
+    """Argparse type: an integer >= 0."""
     try:
         n = int(value)
     except ValueError as e:
@@ -76,7 +84,7 @@ def non_negative_int(value: str) -> int:
 
 
 def non_negative_float(value: str) -> float:
-    """argparse type: a finite number >= 0."""
+    """Argparse type: a finite number >= 0."""
     try:
         x = float(value)
     except ValueError as e:
@@ -87,7 +95,7 @@ def non_negative_float(value: str) -> float:
 
 
 def positive_float(value: str) -> float:
-    """argparse type: a finite number > 0."""
+    """Argparse type: a finite number > 0."""
     try:
         x = float(value)
     except ValueError as e:
@@ -98,7 +106,7 @@ def positive_float(value: str) -> float:
 
 
 def fraction(value: str) -> float:
-    """argparse type: a finite number in [0, 1]."""
+    """Argparse type: a finite number in [0, 1]."""
     try:
         x = float(value)
     except ValueError as e:
@@ -109,14 +117,19 @@ def fraction(value: str) -> float:
 
 
 def json_out_name(value: str) -> str:
-    """argparse type for result files: a plain *.json file name (they are always written under runs/)."""
+    """Argparse type for result files: a plain *.json file name (they are always written under runs/)."""
     if Path(value).name != value or not value.endswith(".json") or value.startswith("."):
         raise argparse.ArgumentTypeError("must be a plain .json file name; results are always written under runs/")
     return value
 
 
+def log_to_stdout() -> None:
+    """Show this process's INFO log lines on stdout, bare; the command-line entry points call it first."""
+    logging.basicConfig(level=logging.INFO, format="%(message)s", stream=sys.stdout)
+
+
 def run_dir(run: str) -> Path:
-    """checkpoints/<run>, refusing names that would resolve outside checkpoints/."""
+    """Return checkpoints/<run>, refusing names that would resolve outside checkpoints/."""
     path = CKPT / run_name(run)
     if not path.resolve().is_relative_to(CKPT.resolve()):  # e.g. checkpoints/<run> is a symlink elsewhere
         raise CheckpointError(f"run directory escapes {CKPT}: {run}")
@@ -127,7 +140,7 @@ def log_metrics(row: dict[str, Any]) -> None:
     """Append one JSON row (with a timestamp) to runs/metrics.jsonl."""
     RUNS.mkdir(exist_ok=True)
     row = {"ts": time.time(), **row}
-    with open(METRICS, "a") as f:
+    with METRICS.open("a") as f:
         f.write(json.dumps(row) + "\n")
 
 
@@ -151,6 +164,25 @@ def resolve_checkpoint_path(path: str | Path, root: Path | None = None) -> Path:
     return p
 
 
+def _check_int_fields(config: Mapping[str, object], name: str) -> None:
+    """Every integer architecture key that is present must be a real int inside CONFIG_INT_BOUNDS."""
+    for key, (lo, hi) in CONFIG_INT_BOUNDS.items():
+        if key not in config:
+            continue
+        value = config[key]
+        if isinstance(value, bool) or not isinstance(value, int) or not lo <= value <= hi:
+            raise CheckpointError(f"{name}: config[{key!r}] must be an int in [{lo}, {hi}], got {value!r}")
+
+
+def _check_dropout(config: Mapping[str, object], name: str) -> None:
+    """Dropout, if set, must be a number in [0, 1); a bool is not accepted as a number."""
+    if "dropout" not in config:
+        return
+    dropout = config["dropout"]
+    if isinstance(dropout, bool) or not isinstance(dropout, (int, float)) or not 0 <= dropout < 1:
+        raise CheckpointError(f"{name}: config['dropout'] must be a number in [0, 1), got {dropout!r}")
+
+
 def validate_config(config: object, name: str = "checkpoint") -> dict[str, Any]:
     """Check an architecture config before it reaches the model constructor; raise CheckpointError.
 
@@ -159,30 +191,21 @@ def validate_config(config: object, name: str = "checkpoint") -> dict[str, Any]:
     it describes must stay under the 10M-parameter budget. The parameter count is taken on
     PyTorch's "meta" device, so an oversized config is refused without allocating any memory.
     """
-    from agent.model import DEFAULT_CONFIG, PARAM_LIMIT, Policy, param_count
-
     if not isinstance(config, dict):
         raise CheckpointError(f"{name}: config must be a dict, got {type(config).__name__}")
     unknown = sorted(str(k) for k in set(config) - ALLOWED_CONFIG_KEYS)
     if unknown:
         raise CheckpointError(f"{name}: unexpected config keys {unknown}")
-    for key, (lo, hi) in CONFIG_INT_BOUNDS.items():
-        if key not in config:
-            continue
-        value = config[key]
-        if isinstance(value, bool) or not isinstance(value, int) or not lo <= value <= hi:
-            raise CheckpointError(f"{name}: config[{key!r}] must be an int in [{lo}, {hi}], got {value!r}")
-    if "dropout" in config:
-        dropout = config["dropout"]
-        if isinstance(dropout, bool) or not isinstance(dropout, (int, float)) or not 0 <= dropout < 1:
-            raise CheckpointError(f"{name}: config['dropout'] must be a number in [0, 1), got {dropout!r}")
-    d, heads = config.get("d", DEFAULT_CONFIG["d"]), config.get("heads", DEFAULT_CONFIG["heads"])
+    _check_int_fields(config, name)
+    _check_dropout(config, name)
+    d = config.get("d", model.DEFAULT_CONFIG["d"])
+    heads = config.get("heads", model.DEFAULT_CONFIG["heads"])
     if d % heads:
         raise CheckpointError(f"{name}: config 'd' ({d}) must be divisible by 'heads' ({heads})")
     with torch.device("meta"):
-        n_params = param_count(Policy(**config))
-    if n_params >= PARAM_LIMIT:
-        raise CheckpointError(f"{name}: config describes {n_params:,} parameters (limit {PARAM_LIMIT:,})")
+        n_params = model.param_count(model.Policy(**config))
+    if n_params >= model.PARAM_LIMIT:
+        raise CheckpointError(f"{name}: config describes {n_params:,} parameters (limit {model.PARAM_LIMIT:,})")
     return dict(config)
 
 
@@ -197,7 +220,7 @@ def load_checkpoint(path: str | Path) -> dict[str, Any]:
     p = resolve_checkpoint_path(path)
     if p.stat().st_size > MAX_CHECKPOINT_BYTES:
         raise CheckpointError(f"{p.name}: {p.stat().st_size:,} bytes is over the {MAX_CHECKPOINT_BYTES:,}-byte limit")
-    ck = torch.load(p, map_location="cpu", weights_only=True)
+    ck: object = torch.load(p, map_location="cpu", weights_only=True)
     if not isinstance(ck, dict) or not isinstance(ck.get("model"), dict):
         raise CheckpointError(f"{p.name}: expected a dict with a 'model' state dict")
     if not all(isinstance(k, str) and isinstance(v, torch.Tensor) for k, v in ck["model"].items()):
@@ -210,11 +233,9 @@ def load_checkpoint(path: str | Path) -> dict[str, Any]:
 
 def load_policy(path: str | Path, dev: torch.device | None = None) -> tuple[Policy, dict[str, Any]]:
     """Build a Policy from a checkpoint; returns (policy in eval mode on `dev`, metadata)."""
-    from agent.model import Policy, device
-
-    dev = dev or device()
+    dev = dev or model.device()
     ck = load_checkpoint(path)
-    p = Policy(**ck.get("config", {}))
+    p = model.Policy(**ck.get("config", {}))
     try:
         p.load_state_dict(ck["model"])
     except RuntimeError as e:  # missing / unexpected / wrongly shaped tensors
@@ -233,7 +254,7 @@ def wilson(wins: int, n: int, z: float = 1.96) -> tuple[float, float]:
     return ((c - h) / d, (c + h) / d)
 
 
-def summarize_results(results: list[dict[str, Any]]) -> dict[str, float]:
+def summarize_results(results: Sequence[GameResult]) -> dict[str, float]:
     """Win/loss/draw rates and mean crowns from a list of finished-game infos."""
     n = len(results)
     if n == 0:
@@ -249,48 +270,61 @@ def summarize_results(results: list[dict[str, Any]]) -> dict[str, float]:
     }
 
 
+@dataclass(frozen=True)
+class Opposition:
+    """Who the evaluated policy plays against: the built-in bot, or `policy` when one is given."""
+
+    deck: str = "default"  # the enemy's deck, as sim/server.ts names it
+    policy: Policy | None = None
+
+
+def _numpy_actions(policy: Policy, obs: np.ndarray, mask: np.ndarray, temps: DecodeTemps) -> np.ndarray:
+    """One sampled action per env as an int64 array, for observations given as numpy arrays."""
+    dev = next(policy.parameters()).device
+    actions, _, _ = policy.act(torch.from_numpy(obs).to(dev), torch.from_numpy(mask).to(dev), **temps)
+    return actions.cpu().numpy()
+
+
 @torch.no_grad()
 def evaluate(
     policy: Policy,
     n_games: int = 200,
-    enemy_deck: str = "default",
     workers: int = 8,
-    temps: dict[str, float] | None = None,
+    *,
     seed0: int = EVAL_SEED0,
-    opponent: Policy | None = None,
+    temps: DecodeTemps | None = None,
+    versus: Opposition | None = None,
 ) -> dict[str, Any]:
-    """Play n_games (one per env, fixed seeds) against the built-in bot, or against `opponent`.
+    """Play n_games (one per env, seeds seed0, seed0+1, ...) against the built-in bot or `versus.policy`.
 
     Returns win/loss/draw rates, mean crowns, cards per game and a [32][18] placement heatmap.
+    The policy is put in eval mode for the games and returned to training mode if it was in it.
     """
     temps = temps or EVAL_TEMPS
-    dev = next(policy.parameters()).device
+    versus = versus or Opposition()
     was_training = policy.training
     policy.eval()
-    enemy = "policy" if opponent is not None else "bot"
     heat = np.zeros((ROWS, COLS), dtype=np.int64)
-    results: list[dict[str, Any] | None] = [None] * n_games
-    with CREnv(n_games, workers, enemy_deck=enemy_deck, enemy=enemy) as env:
+    finished: list[GameResult | None] = [None] * n_games
+    enemy = "policy" if versus.policy is not None else "bot"
+    with CREnv(n_games, workers, enemy_deck=versus.deck, enemy=enemy) as env:
         obs, mask = env.reset(seeds=[seed0 + i for i in range(n_games)])
         active = np.ones(n_games, dtype=bool)
         while active.any():
-            a, _, _ = policy.act(torch.from_numpy(obs).to(dev), torch.from_numpy(mask).to(dev), **temps)
-            a = a.cpu().numpy()
+            a = _numpy_actions(policy, obs, mask, temps)
             ea = None
-            if opponent is not None:
-                ea, _, _ = opponent.act(
-                    torch.from_numpy(env.enemy_obs).to(dev), torch.from_numpy(env.enemy_mask).to(dev), **temps
-                )
-                ea = ea.cpu().numpy()
+            if versus.policy is not None:
+                ea = _numpy_actions(versus.policy, env.enemy_obs, env.enemy_mask, temps)
             obs, mask, _, done, infos = env.step(a, ea)
             for i in np.flatnonzero(active & env.played):
                 t = (a[i] - 1) % TILES
                 heat[t // COLS, t % COLS] += 1
             for i in np.flatnonzero(active & done):
-                results[i] = infos[i]
+                finished[i] = infos[i]
                 active[i] = False
     if was_training:
         policy.train()
+    results = [r for r in finished if r is not None]  # every game: the loop ends when none is active
     return {
         **summarize_results(results),
         "cards_per_game": float(np.mean([r["cards_played"] for r in results])),
