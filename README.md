@@ -6,7 +6,7 @@ reinforcement learning in a headless simulator, beats a random-move bot in 99.6%
 games, and plays live Training Camp matches on an Android phone. Model inference takes 1.2 ms per
 decision on one CPU thread of an Apple Silicon Mac and 4.8 ms on an x86-64 Windows laptop.
 
-[![CI](https://github.com/gokul6350/clash-royale-agent-from-scratch/actions/workflows/ci.yml/badge.svg)](https://github.com/gokul6350/clash-royale-agent-from-scratch/actions/workflows/ci.yml)
+[![CI](https://github.com/ReeganKumaran/clash-royale-agent-from-scratch/actions/workflows/ci.yml/badge.svg)](https://github.com/ReeganKumaran/clash-royale-agent-from-scratch/actions/workflows/ci.yml)
 ![parameters: 847,619, under 10M](https://img.shields.io/badge/parameters-847%2C619_(%3C10M)-blue)
 ![tests: 291 passing](https://img.shields.io/badge/tests-291_passing-brightgreen)
 ![line coverage: 94%](https://img.shields.io/badge/coverage-94%25-brightgreen)
@@ -260,7 +260,7 @@ Requirements: Python 3.12+ (3.14 used), Node 20+ and git. Live play also needs `
 an Android phone with USB debugging.
 
 ```bash
-git clone https://github.com/gokul6350/clash-royale-agent-from-scratch.git && cd clash-royale-agent-from-scratch
+git clone https://github.com/ReeganKumaran/clash-royale-agent-from-scratch.git && cd clash-royale-agent-from-scratch
 bash scripts/setup.sh                       # venv, pinned dependencies, simulator at its pinned commit
 
 .venv/bin/python -m agent.model             # prints 847,619 parameters, 8.5% of the 10M limit
