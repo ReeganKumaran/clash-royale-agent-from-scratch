@@ -1,31 +1,56 @@
 # Security
 
-CR Agent is an offline system: a PyTorch policy, a local simulator, a local Streamlit dashboard and an
-Android phone driven over USB. It has no server exposed to the internet, no user accounts and no
-external AI APIs. The risks that do exist, and how each one is handled:
+CR Agent is an offline system: a PyTorch policy, a local simulator, a Streamlit dashboard and an
+Android phone driven over USB. It has no user accounts, stores no personal data, needs no secrets
+and calls no external AI APIs. The public copy of the dashboard is read-only.
+
+## Supported versions
+
+Only the latest commit on `main` is supported; fixes are made there.
+
+## Reporting a vulnerability
+
+Please report privately through GitHub's **private vulnerability reporting**
+(the repository's *Security* tab → *Report a vulnerability*). Do not open a public issue for a
+security problem. We aim to acknowledge a report within 48 hours and to ship a fix or a mitigation
+within 7 days, and we credit reporters who want to be credited.
+
+## Trust boundaries
+
+| Input | Trusted? | How it is handled |
+|---|---|---|
+| Checkpoint files (`*.pt`) | No | One loader: `.pt` inside the repo only, at most 64 MB, `torch.load(weights_only=True)`, state dict must map names to tensors, architecture config validated (types, bounds, `d % heads`, parameter budget computed on the `meta` device before anything is allocated) |
+| Screen readings from the phone | No | Containers and types checked, numbers clamped, unknown or malformed card ids dropped, unit list capped (`sanitize_state`) |
+| `runs/*.json*` read by the dashboard | No | Size-limited reads (tail only for logs), every live-state field type- and range-checked (`sanitize_live_state`), card ids matched against a strict pattern, all HTML escaped |
+| CLI arguments and `config/launcher.json` | No | Typed argparse validators; run names cannot leave `checkpoints/`; adb serials, tap coordinates, key codes and the app activity are validated before anything reaches `adb shell` |
+| Commands sent to the simulator bridge | No | `sim/server.ts` validates every field and replies with an error message only (stack traces go to stderr) |
+| The simulator's source | Pinned | Fetched over https at an exact 40-character commit, installed with `npm ci --ignore-scripts` |
+
+## Measures
 
 | Risk | Measure | Where | Tested in |
 |---|---|---|---|
-| A tampered checkpoint runs code when loaded (pickle deserialization) | Every load goes through one function that uses `torch.load(weights_only=True)`, accepts only `.pt` files inside the repository and allow-lists the architecture config keys | `agent/common.py` (`load_checkpoint`, `resolve_checkpoint_path`) | `tests/test_security.py` |
-| Screen reading returns garbage (NaN, out-of-range numbers, unknown cards) | Perceived state is sanitized before it reaches the policy: numbers clamped to legal ranges, unknown cards and sides dropped, missing towers treated as destroyed | `live/obs_builder.py` (`sanitize_state`) | `tests/test_live_inputs.py` |
-| Invalid actions or settings reach the simulator | Action indices, seed counts and enemy modes are validated with clear errors | `sim/env.py` (`_validate_actions`, `CREnv.__init__`) | `tests/test_security.py`, `tests/test_sim.py` |
-| HTML injection in the dashboard | The only raw HTML is the live-stream `<img>`; its URL is rebuilt from a validated `http(s)` scheme, a localhost host and a numeric port, and the other values are escaped | `dashboard/data.py` (`safe_stream_url`), `dashboard/app.py` | `tests/test_security.py`, `tests/test_dashboard.py` |
-| Writing outside the results folder | `--out` for evaluations must be a plain `.json` file name; results always go to `runs/` | `agent/eval_baselines.py` | `tests/test_pipeline.py` |
-| Downloads over insecure transports | The optional detector script only downloads over `https` | `live/train_yolo.py` | — |
-| Third-party install scripts | The simulator and `tsx` are installed with `npm ci --ignore-scripts` at a pinned commit and lockfile | `scripts/setup_sim.sh`, `package-lock.json` | CI |
-| Leaked secrets | No secrets are needed. The single optional key (`ROBOFLOW_API_KEY`, for an unused detector experiment) is read from the environment; `.env` is git-ignored and `.env.example` documents it | `.env.example`, `.gitignore` | — |
-| Vulnerable dependencies | Exact version pins; `pip-audit` runs in CI on every push and Dependabot opens update PRs weekly | `requirements*.txt`, `.github/workflows/ci.yml`, `.github/dependabot.yml` | CI |
-| Unsafe code patterns | `ruff` runs with the bandit (`S`) rule set; the only suppressed rules are documented in `pyproject.toml` (fixed subprocess commands for `adb`/`node`, `random` used for game seeds) | `pyproject.toml` | CI |
-| Local services reachable from the network | The phone video stream binds to `127.0.0.1` only. The dashboard also binds to `127.0.0.1` only (Streamlit's own default is every interface), runs headless and sends no usage statistics, set in the repository's Streamlit config, which `streamlit run` reads when started from the repository root | `live/play.py` (`Streamer`), `.streamlit/config.toml` | `tests/test_security.py` |
+| A tampered checkpoint runs code or exhausts memory when loaded | See *Trust boundaries*; there is exactly one `torch.load` call in the code base | `agent/common.py` (`load_checkpoint`, `validate_config`) | `tests/test_security.py`, `tests/test_hardening.py` |
+| Writing outside the project folders | `--run` must be a plain name and `checkpoints/<run>` must resolve inside `checkpoints/`; result files must be plain `.json` names under `runs/` | `agent/common.py` (`run_name`, `run_dir`, `json_out_name`) | `tests/test_hardening.py` |
+| Shell injection through adb | adb runs from an absolute path with a list of arguments (no local shell); the strings that reach the device shell are validated serials, bounded integer coordinates, allow-listed key codes and a pattern-checked activity name | `live/device.py`, `live/launcher.py` | `tests/test_hardening.py`, `tests/test_devices.py` |
+| HTML injection in the dashboard | The only raw HTML is the live-stream `<img>`: its URL is rebuilt from a validated scheme, a loopback host and a numeric port, and the alt text is escaped | `dashboard/data.py` (`safe_stream_url`), `dashboard/app.py` | `tests/test_dashboard.py`, `tests/test_hardening.py` |
+| A hosted dashboard starting processes | Phone controls are opt-in (`CR_DASHBOARD_CONTROLS=1`); `_start_match` re-checks the switch and refuses while a launcher or agent is already running | `dashboard/app.py`, `dashboard/data.py` | `tests/test_dashboard.py`, `tests/test_hardening.py` |
+| Two launchers or agents fighting over the phone | Lock files are created atomically (the pid is written to a private file, then hard-linked into place, so a lock never exists without its pid); stale locks from crashed runs are recovered; both the launcher and the live agent take one | `live/locks.py` (`acquire_pidfile`), `live/launcher.py`, `live/play.py` | `tests/test_hardening.py`, `tests/test_live_session.py` |
+| Local video stream abused by a web page | Loopback only; requests must carry a loopback `Host` header (blocks DNS rebinding); `<img>` embeds from other sites are refused (`Sec-Fetch-Site` plus a loopback `Origin`/`Referer` check); at most 4 viewers, enforced before a thread is started; write timeout; `nosniff` / `no-store` headers; shut down on exit | `live/stream.py` (`Streamer`) | `tests/test_hardening.py` |
+| Resource leaks on errors | Simulator workers are shut down if start-up fails part-way and in a `finally` during training; capture, tap shell and stream server are closed on exit | `sim/env.py`, `agent/train_ppo.py`, `live/play.py` | `tests/test_pipeline.py`, `tests/test_live_session.py` |
+| Vulnerable or swapped dependencies | Exact version pins; CI runs `pip-audit` (pinned) on every requirements file and `npm audit`; every GitHub Action is pinned to a full commit SHA | `requirements*.txt`, `package-lock.json`, `.github/workflows/ci.yml` | CI |
+| Unsafe code patterns | `ruff` with the bandit (`S`) rules on, including the subprocess checks; each remaining subprocess call carries a one-line justification | `pyproject.toml` | CI |
+| Acting on a stale or changed screen | Just before each tap a fresh frame is checked again: enough elixir, the battle still on screen, and the chosen card still in its slot; a stalled video stream raises instead of serving a frozen frame | `live/play.py` (`_commit_action`, `LiveSession.still_valid`), `live/device.py` | `tests/test_live_session.py` |
+| Leaked secrets or personal data | No secrets exist; `.env` files are git-ignored; a local home-directory path found in a training log was redacted (recorded in `training_evidence/manifest.json`) and the script that printed it now logs repo-relative paths only | `.gitignore` | — |
+
+Dependabot is configured but its version-update pull requests are paused, because each one opens a
+second branch and this submission must stay on a single branch; the CI audits above cover known
+vulnerabilities on every push.
 
 ## Game terms of service
 
 Automating Clash Royale can break Supercell's terms of service. The match launcher presses *Battle*
 only while multiplayer is still locked (the tutorial); after that it opens **Training Camp** from the
-menu and refuses to press *Battle*, which would start a multiplayer match (`live/launcher.py`). Use a
-secondary account, Training Camp or Friendly Battles only.
-
-## Reporting a problem
-
-Open a GitHub issue with the label `security`, or contact the maintainers privately through GitHub if
-the details should not be public.
+menu and never presses *Battle*, which would start a multiplayer match (`live/launcher.py`, tested in
+`tests/test_hardening.py` and `tests/test_devices.py`). Use a secondary account, Training Camp or
+Friendly Battles only.

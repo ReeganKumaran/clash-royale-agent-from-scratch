@@ -42,13 +42,13 @@ Each row of the PS-AI-02 rubric, the claim made for **CR Agent**, the file that 
 |---|---|---|
 | **847,619 parameters**, 8.5% of the 10M budget | `agent/model.py` | `python -m agent.model` |
 | Fast model: **1.18 ms per decision** for model inference only (1 CPU thread, Apple Silicon (arm64) Mac, mean of 1,000, p95 1.22 ms) and 4.84 ms on an x86-64 Windows laptop (AMD Ryzen 9 8940HX, p95 5.60 ms). Screen capture and screen reading are not included; the live loop logs its end-to-end time per decision in `runs/live.jsonl`. About 120 simulated games/s with 8 workers; a PPO epoch takes about 80 s | `runs/latency.json` (arm64), `runs/latency_x86_64.json` (x86-64); `README.md` | `python -m agent.bench_latency --out latency_<machine>.json` |
-| The dashboard shows the 1,000-game held-out results, win rate by epoch (epoch 0 → final), the placement heatmap per epoch, a live phone view with detections, and the live play log; every chart has a text or table alternative | `dashboard/app.py`, `dashboard/data.py`; `tests/test_dashboard.py`; screenshots in `training_evidence/images/dashboard_and_results/` | `streamlit run dashboard/app.py` → http://127.0.0.1:8501 |
+| The dashboard shows the 1,000-game held-out results, win rate by epoch (epoch 0 → final), the placement heatmap per epoch, a live phone view with detections, and the live play log; every chart has a text or table alternative | `dashboard/app.py`, `dashboard/data.py`; `tests/test_dashboard.py`; screenshots in `training_evidence/images/dashboard_and_results/` | hosted read-only at https://cr-agent-from-scratch.streamlit.app; locally `streamlit run dashboard/app.py` → http://127.0.0.1:8501 |
 
 ## Engineering checks
 
 | Check | Result | Command |
 |---|---|---|
 | Lint (pyflakes, bugbear, bandit, pyupgrade rules) and formatting | 0 findings | `ruff check . && ruff format --check .` |
-| Tests and coverage | 94 tests, 81% line coverage, 80% floor enforced in CI | `python -m pytest --cov` |
+| Tests and coverage | 221 tests, 93% line coverage, 90% floor enforced in CI | `python -m pytest --cov` |
 | Dependency audit | No known vulnerabilities | `pip-audit -r requirements.txt -r requirements-dev.txt` |
 | Security measures | Listed with files and tests | [`SECURITY.md`](SECURITY.md) |

@@ -7,21 +7,52 @@ Training Camp matches on an Android phone. The network itself needs about 1.2 ms
 thread of an Apple Silicon (arm64) Mac and about 4.8 ms on an x86-64 Windows laptop (model inference
 only; screen capture and screen reading on the phone take longer).
 
-[![CI](https://github.com/NINJA981/arena-lab-clash-royale-rl/actions/workflows/ci.yml/badge.svg)](https://github.com/NINJA981/arena-lab-clash-royale-rl/actions/workflows/ci.yml)
+[![CI](https://github.com/gokul6350/clash-royale-agent-from-scratch/actions/workflows/ci.yml/badge.svg)](https://github.com/gokul6350/clash-royale-agent-from-scratch/actions/workflows/ci.yml)
 ![params](https://img.shields.io/badge/parameters-847%2C619_(%3C10M)-blue)
-![tests](https://img.shields.io/badge/tests-94_passing-brightgreen)
-![coverage](https://img.shields.io/badge/coverage-81%25-brightgreen)
+![tests](https://img.shields.io/badge/tests-221_passing-brightgreen)
+![coverage](https://img.shields.io/badge/coverage-93%25-brightgreen)
 ![license](https://img.shields.io/badge/license-MIT-lightgrey)
 
 | | |
 |---|---|
-| Live demo | Runs locally (it drives a phone over USB): `streamlit run dashboard/app.py` → http://127.0.0.1:8501 |
+| Hosted dashboard (read-only) | **[cr-agent-from-scratch.streamlit.app](https://cr-agent-from-scratch.streamlit.app)**: held-out results, win rate from epoch 0, placement heatmaps |
+| Live play | Runs on a laptop that drives an Android phone over USB: `CR_DASHBOARD_CONTROLS=1 streamlit run dashboard/app.py` |
 | Submission checkpoint | [`checkpoints/ppo/final.pt`](checkpoints/ppo/final.pt) (3.4 MB) |
 | Rubric → evidence map | [`EVALUATION.md`](EVALUATION.md) |
 | Full training evidence | [`training_evidence/EVIDENCE.md`](training_evidence/EVIDENCE.md) |
 | Technical details | [`docs/TECHNICAL.md`](docs/TECHNICAL.md) (observation, model, perception, live play) |
 
 ---
+
+## Submission at a glance
+
+**Chosen vertical.** *Clash of Commits*, problem statement **PS-AI-02**: build and train a compact deep
+learning model from scratch that plays Clash Royale. The persona is a clan at a 24-hour hackathon that
+needs an agent which reads the board, manages elixir and places counters in real time, without hard-coded
+if-else rules or a slow cloud language model.
+
+**Approach and logic.** The agent is a smart, context-driven decision maker. Every 0.5–1 s it reads the
+current game context (its four cards, elixir, tower health and every visible unit) and decides *whether*
+to act and *what* and *where* to play:
+
+1. **Observe:** the board becomes 64 unit tokens plus elixir, time, towers, hand and next card, mirrored
+   so the agent always plays from the bottom.
+2. **Mask:** illegal moves (not enough elixir, illegal tiles) are removed using the game's own rules, so
+   every decision is valid.
+3. **Decide:** a 3-layer Transformer (847,619 parameters, random init) outputs *wait*, or *card × tile*
+   from 2,305 actions.
+4. **Learn:** imitation of a scripted bot (20,000 games), then PPO with a KL anchor, then self-play.
+
+**How it works end to end.** Training runs headless in an open-source simulator (about 120 games/s).
+The same policy then plays the real game: phone screen → screen reading → the same observation →
+policy → two ADB taps. The dashboard shows held-out results, the win-rate curve from epoch 0 to the
+final checkpoint and per-epoch placement heatmaps; it is [hosted read-only](https://cr-agent-from-scratch.streamlit.app) and, on the laptop
+driving the phone, adds a live view with the model's probabilities and intended tile.
+
+**Assumptions.** The simulator approximates the real game; the live demo uses Training Camp or
+Friendly Battles only, on a secondary account; the phone runs at a fixed resolution that matches
+`config/calibration.json`; the hosted dashboard shows recorded results, because live play needs a phone on USB.
+The full list is under [Assumptions and limitations](#assumptions-and-limitations).
 
 ## The problem and how this solves it
 
@@ -54,6 +85,8 @@ numbers a few points either side of these.
 | Simulator's scripted bot, same deck | 0.4% (4/1000) | 46.7% | **52.0%** (520/1000, CI 48.9–55.1) |
 | Scripted bot with a random deck | — | 61.7% | **66.9%** |
 | Idle opponent (sanity check) | 100% | — | 100% |
+
+**Fresh test seeds** (from 5,000,000; never used in training or per-epoch evaluation, run once after training): 99.5% vs random (995/1000), 52.3% vs the scripted bot (523/1000), 100% vs idle, in [`runs/test_eval.json`](runs/test_eval.json).
 
 Sources: [`runs/eval_baselines.json`](runs/eval_baselines.json), [`runs/eval_baselines_init.json`](runs/eval_baselines_init.json),
 [`training_evidence/logs/final_eval.log`](training_evidence/logs/final_eval.log). The scripted bot is also the
@@ -107,11 +140,11 @@ problem statement forbids external AI APIs for decisions, and everything runs on
 | Criterion | What was done | Files |
 |---|---|---|
 | **Problem Statement Alignment** | Every requirement maps to working code and measured evidence (table above); held-out results and the epoch-0-to-final curve are on the dashboard | `EVALUATION.md`, `dashboard/app.py`, `runs/` |
-| **Code Quality** | One agent, clear packages (`agent/`, `sim/`, `live/`, `dashboard/`); ruff with pyflakes, bugbear, bandit and pyupgrade rules: 0 findings; type hints and docstrings on public functions; named constants; pure functions split out of training loops | `pyproject.toml`, `agent/train_ppo.py`, `dashboard/data.py` |
-| **Security** | Checkpoints load with `weights_only=True` from inside the repo only; screen-read input is sanitized; action and argument validation; HTML-safe dashboard; pinned dependencies, `pip-audit` and Dependabot; no secrets needed | [`SECURITY.md`](SECURITY.md), `agent/common.py`, `live/obs_builder.py` |
+| **Code Quality** | One agent, clear packages (`agent/`, `sim/`, `live/`, `dashboard/`); ruff with pyflakes, bugbear, bandit, pyupgrade and a cyclomatic-complexity limit of 10: 0 findings; small single-purpose functions and modules (the live loop is a `LiveSession` class with the video server, drawing and locks in their own modules; the menu driver is a `Launcher` with one handler per screen); typed interfaces (`Capture` protocol), docstrings, named constants; cleanup guaranteed on error paths | `pyproject.toml`, `agent/train_ppo.py`, `dashboard/data.py` |
+| **Security** | One safe checkpoint loader (`weights_only=True`, size cap, config validated before allocation); every untrusted input validated (screen readings, dashboard files, CLI arguments, adb strings, simulator commands); read-only public dashboard; hardened local video stream; SHA-pinned CI actions, `pip-audit` and `npm audit`; bandit rules on with no blanket exemptions; no secrets | [`SECURITY.md`](SECURITY.md), `agent/common.py`, `live/device.py`, `dashboard/data.py` |
 | **Efficiency** | 847,619 parameters; model inference 1.18 ms per decision on one CPU thread of an Apple Silicon (arm64) Mac (p95 1.22 ms), 4.84 ms on an x86-64 Windows laptop with an AMD Ryzen 9 8940HX (p95 5.60 ms); tile head runs only on rows that play a card; ~120 simulated games/s across 8 workers; cached dashboard reads | `runs/latency.json`, `runs/latency_x86_64.json`, `agent/model.py`, `sim/env.py` |
-| **Testing** | 94 tests, 81% line coverage, CI on every push: model, security, input sanitization, training maths, dashboard rendering and accessibility, and end-to-end random-init → imitation → PPO → evaluation runs against the real simulator | `tests/`, `.github/workflows/ci.yml` |
-| **Accessibility** | Dashboard: one page heading and ordered sections, a text or table alternative for every chart, phases distinguished by marker shape as well as colour, alt text on images. Repo: one-command setup, pinned simulator source, clear errors when something is missing | `dashboard/app.py`, `tests/test_dashboard.py`, `scripts/setup.sh` |
+| **Testing** | 221 tests, 93% line coverage (90% floor in CI), CI on every push: model, security, input sanitization, training maths, dashboard rendering and accessibility, and end-to-end random-init → imitation → PPO → evaluation runs against the real simulator | `tests/`, `.github/workflows/ci.yml` |
+| **Accessibility** | Dashboard: one page heading and ordered sections; a text or table alternative for every chart (including a top-5 table for the live placement map); a *Pause live updates* switch that stops auto-refresh and moving video (WCAG 2.2.2); labelled heatmap axes; human-readable table headers; descriptive alt text; phases told apart by marker shape and towers by solid/dashed outline, never by colour alone. Repo: one-command setup, pinned simulator, clear errors | `dashboard/app.py`, `tests/test_dashboard.py`, `scripts/setup.sh` |
 
 ## Setup, run and test
 
@@ -119,11 +152,11 @@ Requirements: Python 3.12+ (3.14 used), Node 20+ and git. For live play only: `a
 Android phone with USB debugging.
 
 ```bash
-git clone https://github.com/NINJA981/arena-lab-clash-royale-rl.git && cd arena-lab-clash-royale-rl
+git clone https://github.com/gokul6350/clash-royale-agent-from-scratch.git && cd clash-royale-agent-from-scratch
 bash scripts/setup.sh                       # venv, pinned dependencies, simulator at its pinned commit
 
 .venv/bin/python -m agent.model             # 847,619 parameters, 8.5% of the 10M limit
-.venv/bin/python -m pytest                  # 94 tests (simulator tests run because setup fetched it)
+.venv/bin/python -m pytest                  # 221 tests (simulator tests run because setup fetched it)
 .venv/bin/ruff check . && .venv/bin/ruff format --check .
 .venv/bin/streamlit run dashboard/app.py    # dashboard on http://127.0.0.1:8501
 ```
@@ -140,20 +173,29 @@ Reproduce the evidence:
 Retrain from scratch: `python -m agent.train_bc` (20,000 teacher games, then imitation), then
 `python -m agent.train_ppo`. Live play: see [`docs/TECHNICAL.md`](docs/TECHNICAL.md#live-play).
 
-**Environment variables:** none are needed. `ROBOFLOW_API_KEY` is read only by the optional, unused
-detector experiment `live/train_yolo.py` (see [`.env.example`](.env.example)).
+**Environment variables:** none are needed. `CR_DASHBOARD_CONTROLS=1` shows the phone controls
+(Start match, Stop agent) on the dashboard; without it the dashboard is read-only, which is how it is hosted. No secrets or API keys are
+used anywhere.
+
+## Deployment
+
+The dashboard is hosted on Streamlit Community Cloud at **https://cr-agent-from-scratch.streamlit.app**, deployed straight from
+`main` with `dashboard/app.py` as the entrypoint. Community Cloud installs `dashboard/requirements.txt`
+(Streamlit, Altair, pandas, NumPy only, no PyTorch), so the hosted app is small and starts quickly. The
+phone controls stay off there because `CR_DASHBOARD_CONTROLS` is not set.
 
 ## Repository layout
 
 ```
 agent/              policy network, imitation and PPO training, evaluation, latency benchmark
 sim/                Python wrapper and Node bridge for the third-party simulator
-live/               phone capture, calibration, screen reading, observation builder, play loop
+live/               phone capture (device), calibration, screen reading (perception), observation builder,
+                    play loop (play: LiveSession), video server (stream), drawing (render), locks, launcher
 dashboard/          Streamlit dashboard (app.py) and its tested data layer (data.py)
 checkpoints/        the two shipped checkpoints: bc/final.pt and ppo/final.pt
 runs/               evaluation results, per-epoch training metrics, latency
 training_evidence/  logs, charts, file hashes and a verification script
-tests/              94 pytest tests
+tests/              221 pytest tests
 scripts/            setup.sh (everything) and setup_sim.sh (simulator only)
 config/             card metadata, phone calibration, launcher settings
 docs/TECHNICAL.md   observation and action contract, model, perception, live play
@@ -170,10 +212,17 @@ docs/TECHNICAL.md   observation and action contract, model, perception, live pla
   meaningful ones.
 - **Screen reading is hand-written** (template matching and colour rules, not a trained detector): enemy troops
   are seen as positions without types, and our own troops are not seen.
-- **Coverage gaps:** the phone loop (`live/play.py` `main`) and parts of perception need a real phone and
-  screenshots, so they are tested only through their pure helpers.
+- **Coverage gaps:** the scrcpy video decoder and the interactive tools (calibration, template capture, preview,
+  latency probe) need a real phone and are excluded from coverage. The live loop, launcher and adb layer are tested
+  with fake devices, and perception on synthetic frames, not on annotated real screenshots.
 - **Rules followed:** Training Camp / Friendly Battles only, on a secondary account; weights trained from random
   initialisation inside this project; no external AI APIs at decision time. Third-party code and ideas are listed
   in [`THIRD_PARTY.md`](THIRD_PARTY.md).
+
+## Team
+
+Built for PromptWars × IEEE RAS VIT Chennai by S K Gokulbarath ([@gokul6350](https://github.com/gokul6350)),
+Meda Venkata Sai Charan ([@NINJA981](https://github.com/NINJA981)) and Reegan Kumaran
+([@ReeganKumaran](https://github.com/ReeganKumaran)).
 
 Licensed under MIT ([`LICENSE`](LICENSE)); third-party components keep their own terms.

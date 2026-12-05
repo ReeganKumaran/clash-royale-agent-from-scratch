@@ -97,11 +97,10 @@ grep -rnE "torch\.load|from_pretrained|hub\.load|urlopen|YOLO\(" agent sim live 
 ls models
 ```
 
-Expect 7 lines (one `torch.load`, one `YOLO(` in `live/perception.py`, five in `live/train_yolo.py`), then `ls: models: No such file or directory`.
+Expect exactly 1 line (the `torch.load` in `agent/common.py`), then `ls: models: No such file or directory`.
 
 - `load_checkpoint` in `agent/common.py` holds the only `torch.load` call (`weights_only=True`, `.pt` files inside the repository only). Every script, including `agent/train_ppo.py`, loads weights through it, from our own `checkpoints/` folder.
-- `live/train_yolo.py` (five matching lines) is an optional script for a screen-object detector that by default would start from generic COCO-pretrained detector weights. **It was never run.** There is no `models/units.pt`, `runs/yolo/`, `data/yolo/` or `yolov8n.pt` in the repo. The detector library (`ultralytics`) is only a commented-out, optional line in `requirements.txt`, and there are no detector weights.
-- `UnitDetector` in `live/perception.py` would load `models/units.pt` if it existed. It does not, and the live agent's status file `runs/live_state.json` reports `unit_detector: false`.
+- An optional YOLO detector script (`live/train_yolo.py`) and its loader existed during the hackathon. **It was never run** and no detector weights were ever produced; both were removed before submission, so perception loads no model files.
 - The simulator has a folder called `public/models`. It holds 3D character meshes (`.glb`) for its own graphics. We found no neural-network files in the simulator, and our bridge imports only five of its game-logic source files.
 
 **Check 4. The start of the imitation log** (copies of all logs are in `training_evidence/logs/`).
