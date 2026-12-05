@@ -9,7 +9,6 @@ import math
 import re
 import sys
 import time
-from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -270,14 +269,6 @@ def summarize_results(results: Sequence[GameResult]) -> dict[str, float]:
     }
 
 
-@dataclass(frozen=True)
-class Opposition:
-    """Who the evaluated policy plays against: the built-in bot, or `policy` when one is given."""
-
-    deck: str = "default"  # the enemy's deck, as sim/server.ts names it
-    policy: Policy | None = None
-
-
 def _numpy_actions(policy: Policy, obs: np.ndarray, mask: np.ndarray, temps: DecodeTemps) -> np.ndarray:
     """One sampled action per env as an int64 array, for observations given as numpy arrays."""
     dev = next(policy.parameters()).device
@@ -293,29 +284,23 @@ def evaluate(
     *,
     seed0: int = EVAL_SEED0,
     temps: DecodeTemps | None = None,
-    versus: Opposition | None = None,
 ) -> dict[str, Any]:
-    """Play n_games (one per env, seeds seed0, seed0+1, ...) against the built-in bot or `versus.policy`.
+    """Play n_games (one per env, seeds seed0, seed0+1, ...) against the simulator's built-in bot.
 
     Returns win/loss/draw rates, mean crowns, cards per game and a [32][18] placement heatmap.
     The policy is put in eval mode for the games and returned to training mode if it was in it.
     """
     temps = temps or EVAL_TEMPS
-    versus = versus or Opposition()
     was_training = policy.training
     policy.eval()
     heat = np.zeros((ROWS, COLS), dtype=np.int64)
     finished: list[GameResult | None] = [None] * n_games
-    enemy = "policy" if versus.policy is not None else "bot"
-    with CREnv(n_games, workers, enemy_deck=versus.deck, enemy=enemy) as env:
+    with CREnv(n_games, workers) as env:
         obs, mask = env.reset(seeds=[seed0 + i for i in range(n_games)])
         active = np.ones(n_games, dtype=bool)
         while active.any():
             a = _numpy_actions(policy, obs, mask, temps)
-            ea = None
-            if versus.policy is not None:
-                ea = _numpy_actions(versus.policy, env.enemy_obs, env.enemy_mask, temps)
-            obs, mask, _, done, infos = env.step(a, ea)
+            obs, mask, _, done, infos = env.step(a)
             for i in np.flatnonzero(active & env.played):
                 t = (a[i] - 1) % TILES
                 heat[t // COLS, t % COLS] += 1
