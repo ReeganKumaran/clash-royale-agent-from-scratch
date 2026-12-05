@@ -27,12 +27,13 @@ import streamlit as st  # noqa: E402
 
 from dashboard import data  # noqa: E402
 
-LIVE_REFRESH_S = 1.0
+LIVE_REFRESH_S = 1.0  # seconds between live-view refreshes while a feed is active
+IDLE_REFRESH_S = 10.0  # ... and while no agent is running
 
 st.set_page_config(page_title="CR Agent dashboard", page_icon="🎯", layout="wide")
 
 
-@st.cache_data(show_spinner=False)
+@st.cache_data(show_spinner=False, max_entries=4)  # bounded: a new entry per file modification time
 def _cached_jsonl(path: str, mtime: float) -> list[dict]:
     """Parse a JSON-lines file once per modification time instead of on every rerun."""
     return data.read_jsonl(Path(path))
@@ -70,7 +71,9 @@ def arena_overlay() -> tuple[alt.Chart, alt.Chart]:
             stroke=alt.Stroke(
                 "side:N", title="Towers", scale=alt.Scale(domain=["mine", "enemy"], range=["#1f6fd1", "#c62828"])
             ),
-            strokeDash=alt.StrokeDash("side:N", legend=None, scale=alt.Scale(range=[[1, 0], [3, 2]])),
+            strokeDash=alt.StrokeDash(
+                "side:N", legend=None, scale=alt.Scale(domain=["mine", "enemy"], range=[[1, 0], [3, 2]])
+            ),
         )
     )
     return riv, tw
@@ -82,8 +85,8 @@ def tile_heatmap(hm: pd.DataFrame, value: str, title: str, fmt: str) -> alt.Char
         alt.Chart(hm)
         .mark_rect(stroke="#00000010", strokeWidth=0.5)
         .encode(
-            x=alt.X("col:O", title=None, axis=alt.Axis(labels=False, ticks=False)),
-            y=alt.Y("row:O", title=None, axis=alt.Axis(labels=False, ticks=False)),
+            x=alt.X("col:O", title="Column", axis=alt.Axis(values=list(range(0, data.COLS, 3)), labelAngle=0)),
+            y=alt.Y("row:O", title="Row (0 = enemy side)", axis=alt.Axis(values=list(range(0, data.ROWS, 4)))),
             color=alt.condition(
                 f"datum.{value} > 0",
                 alt.Color(f"{value}:Q", title=title, scale=alt.Scale(scheme="blues"), legend=alt.Legend(format=fmt)),
@@ -124,7 +127,7 @@ def render_final_results() -> None:
             f"untrained: {r['Untrained (epoch 0)']:.1%}",
             delta_color="off",
         )
-    latency = data.read_json(data.LATENCY)
+    latency = data.latency_report(data.read_json(data.LATENCY))
     if latency:
         c3.metric(
             f"Model inference per decision (1 CPU thread, {latency.get('machine', '?')})",
@@ -140,10 +143,22 @@ def render_final_results() -> None:
         width="stretch",
     )
     st.caption(
-        "Seeds start at 10,000,000 and were never used in training. 95% intervals are Wilson intervals. "
-        "These 1,000-game numbers are the headline results; the per-epoch curve below uses 200 games "
-        "per point and swings by several points."
+        "Validation seeds start at 10,000,000 and were never used in training. 95% intervals are Wilson "
+        "intervals. These 1,000-game numbers are the headline results; the per-epoch curve below uses 200 "
+        "games per point and swings by several points."
     )
+    test = data.final_results(data.TEST_FINAL, data.TEST_INIT)
+    if not test.empty:
+        st.subheader("Confirmation on fresh test seeds (1,000 games each)", anchor=False)
+        st.dataframe(
+            test.style.format({"Untrained (epoch 0)": "{:.1%}", "Final model": "{:.1%}"}, na_rep="-"),
+            hide_index=True,
+            width="stretch",
+        )
+        st.caption(
+            "Test seeds start at 5,000,000: never used in training or in the per-epoch evaluation, and "
+            "evaluated once, after training, with the same decoding."
+        )
 
 
 # --------------------------------------------------------------------------- training curve
@@ -179,13 +194,14 @@ def _render_training_chart(df: pd.DataFrame, s: dict[str, object]) -> None:
         .mark_rule(strokeDash=[4, 4], color="#666")
         .encode(y="y:Q")
     )
-    teacher_label = teacher.mark_text(align="left", dx=4, dy=-6, color="#666").encode(x=alt.value(0), text="t:N")
+    teacher_label = teacher.mark_text(align="left", dx=4, dy=-6).encode(x=alt.value(0), text="t:N")
     chart = (base.mark_line(strokeWidth=2) + points + teacher + teacher_label).properties(
         height=320, title="Win rate by epoch; marker shape shows the phase"
     )
     st.altair_chart(chart, width="stretch")
     st.caption(
-        f"Text version: {s['start_win']:.0%} at random init, {s['best_win']:.1%} at best (epoch {s['best_step']}), "
+        f"Text version: {s['start_win']:.0%} at random init, {s['best_win']:.1%} at best "
+        f"({s['best_phase']} epoch {s['best_epoch']}), "
         f"{s['latest_win']:.1%} at the last epoch. Circles = imitation, squares = PPO vs bot, "
         "triangles = PPO self-play. The dashed line is the teacher being imitated."
     )
@@ -201,7 +217,7 @@ def render_training(df: pd.DataFrame) -> None:
     c1, c2, c3, c4 = st.columns(4)
     c1.metric("Random init win rate", f"{s['start_win']:.0%}")
     c2.metric("Latest epoch win rate", f"{s['latest_win']:.1%}", f"{(s['latest_win'] - s['start_win']) * 100:+.1f} pts")
-    c3.metric("Best epoch", f"{s['best_win']:.1%}", f"epoch {s['best_step']} ({s['best_phase']})", delta_color="off")
+    c3.metric("Best epoch", f"{s['best_win']:.1%}", f"{s['best_phase']} epoch {s['best_epoch']}", delta_color="off")
     c4.metric("Epochs logged", f"{s['epochs']}")
     _render_training_chart(df, s)
     cols = [
@@ -218,12 +234,15 @@ def render_training(df: pd.DataFrame) -> None:
         "cards_per_game",
     ]
     with st.expander("Data table: losses and win rate for every epoch"):
-        st.dataframe(df[[c for c in cols if c in df]].style.format(precision=3), width="stretch", hide_index=True)
+        table = df[[c for c in cols if c in df]].rename(columns=data.COLUMN_LABELS)
+        st.dataframe(table.style.format(precision=3, na_rep="-"), width="stretch", hide_index=True)
 
 
 def render_heatmap(df: pd.DataFrame) -> None:
     """Render the evaluation card-placement heatmap and top-tile table."""
     st.subheader("Where the agent deploys cards (evaluation games)")
+    if not df.empty and "heatmap" in df:
+        df = df[df.apply(data.has_heatmap, axis=1)]
     if df.empty or "heatmap" not in df:
         st.info("No placement data yet.")
         return
@@ -247,55 +266,89 @@ def render_heatmap(df: pd.DataFrame) -> None:
         "Outlined squares are towers (solid = mine, dashed = enemy). Plays above the river are spells, "
         "or troops after a tower falls."
     )
+    with st.expander("All 576 tiles for this epoch (table and CSV)"):
+        full = hm[["col", "row", "count", "share"]].rename(columns=data.COLUMN_LABELS)
+        st.dataframe(full.style.format({data.COLUMN_LABELS["share"]: "{:.1%}"}), hide_index=True, width="stretch")
+        st.download_button(
+            "Download placements as CSV",
+            full.to_csv(index=False),
+            file_name=f"placements_epoch_{int(row['step'])}.csv",
+            mime="text/csv",
+        )
     right.caption("Most-used tiles (the same data as the heatmap)")
     top = hm.sort_values("count", ascending=False).head(8)
     right.dataframe(
-        top[["col", "row", "count", "share"]].style.format({"share": "{:.1%}"}), hide_index=True, width="stretch"
+        top[["col", "row", "count", "share"]]
+        .rename(columns=data.COLUMN_LABELS)
+        .style.format({data.COLUMN_LABELS["share"]: "{:.1%}"}),
+        hide_index=True,
+        width="stretch",
     )
 
 
 # --------------------------------------------------------------------------- live play
-def _start_match() -> None:
-    """Launch the phone match runner in the background; its output goes to logs/launcher.log."""
+def _start_match() -> bool:
+    """Launch the phone match runner in the background (output in logs/launcher.log); False if refused.
+
+    Refused when the controls are off (defence in depth: the button is hidden then too) or when a
+    launcher or agent is already running, so repeated clicks cannot start duplicate processes.
+    """
+    if not data.controls_enabled() or data.launcher_running():
+        return False
     (ROOT / "logs").mkdir(exist_ok=True)
     # The child inherits the file descriptor, so the parent can close its handle right away.
     with open(ROOT / "logs" / "launcher.log", "a") as log:
-        subprocess.Popen(
-            [sys.executable, "-u", "-m", "live.launcher"],
-            cwd=ROOT,
-            stdout=log,
-            stderr=subprocess.STDOUT,
-            start_new_session=True,
-        )
+        cmd = [sys.executable, "-u", "-m", "live.launcher"]
+        # This interpreter running the repo's own launcher module; nothing from the page is passed in.
+        proc = subprocess.Popen(cmd, cwd=ROOT, stdout=log, stderr=subprocess.STDOUT, start_new_session=True)  # noqa: S603
+    data.LAUNCHER_PID.parent.mkdir(exist_ok=True)
+    data.LAUNCHER_PID.write_text(str(proc.pid))  # claim the lock now, so a quick second click is refused
+    return True
 
 
-@st.fragment(run_every=LIVE_REFRESH_S)
-def render_live_view() -> None:
-    """Render live phone status, controls, placement map, and decision log."""
-    st.header("Live phone view")
-    names = card_names()
+def _render_phone_controls() -> None:
+    """Start/Stop buttons and the launcher status line (only when controls are enabled)."""
     b1, b2, b3 = st.columns([1, 1, 4])
     if b1.button("Start match", type="primary", help="Opens Clash Royale and starts a Training Camp match"):
-        _start_match()
-        st.toast("Starting a training match on the phone")
+        if _start_match():
+            st.toast("Starting a training match on the phone")
+        else:
+            st.toast("A match or the agent is already running")
     if b2.button("Stop agent", help="Stops the agent; the game itself keeps running"):
         data.LIVE_STOP.touch()
         st.toast("Agent stopping")
-    status = data.read_json(data.LAUNCH_STATUS)
-    if status and {"ts", "msg", "state"} <= set(status):
+    status = data.sanitize_launch_status(data.read_json(data.LAUNCH_STATUS))
+    if status:
         line = f"Start match: {status['msg']} ({data.live_state_age(status):.0f} s ago)"
         {"error": b3.error, "in_battle": b3.success}.get(status["state"], b3.info)(line)
     else:
         b3.caption("Start match only opens Training Camp. It never presses Battle once multiplayer is unlocked.")
 
-    state = data.read_json(data.LIVE_STATE)
+
+def render_live_view(paused: bool = False) -> None:
+    """Render live phone status, controls, placement map, and decision log.
+
+    main() runs this as a fragment that refreshes every LIVE_REFRESH_S seconds unless the viewer
+    paused live updates; while paused, the moving video streams are replaced by the last still frame.
+    """
+    st.header("Live phone view")
+    names = card_names()
+    if not data.controls_enabled():
+        st.caption(
+            "Read-only view: phone controls are off. On the laptop connected to the phone, start the "
+            f"dashboard with `{data.CONTROLS_ENV}=1` to show the Start match and Stop agent buttons."
+        )
+    else:
+        _render_phone_controls()
+
+    state = data.sanitize_live_state(data.read_json(data.LIVE_STATE))
     if not state or not data.LIVE_FRAME.exists():
         st.info("No live feed. Start one with `python -m live.play --ckpt checkpoints/ppo/final.pt --dry-run`.")
         return
     age = data.live_state_age(state)
     if age > data.LIVE_STALE_S:
         st.warning(f"Live feed stopped {age:.0f} s ago; showing the last frame and decision.")
-    stream = data.safe_stream_url(state.get("stream")) if age <= data.LIVE_STALE_S else None
+    stream = data.safe_stream_url(state.get("stream")) if age <= data.LIVE_STALE_S and not paused else None
     pid = html.escape(str(state.get("pid", "")))
 
     left, mid, right = st.columns([0.9, 1.2, 0.9])
@@ -304,12 +357,14 @@ def render_live_view() -> None:
             # An <img> on the agent's MJPEG stream keeps playing without Streamlit redrawing it.
             st.markdown(
                 f'<img src="{stream}/phone?pid={pid}" width="330" height="754" '
-                'style="border-radius:8px;object-fit:contain;background:#000" '
+                'style="border-radius:8px;object-fit:contain;background:#000;max-width:100%;height:auto" '
                 'alt="Live phone screen with the agent\'s detections drawn on it">',
                 unsafe_allow_html=True,
             )
         else:
-            st.image(data.LIVE_FRAME.read_bytes(), width=330, caption="Last captured phone screen")
+            frame = data.read_frame(data.LIVE_FRAME)
+            if frame is not None:
+                st.image(frame, width=330, caption="Last captured phone screen")
         st.caption(
             "What the agent reads: hand, elixir and tower HP. Yellow rings mark enemy troops it has "
             "detected; the yellow box and arrow are its intended play."
@@ -365,11 +420,15 @@ def render_live_decision(state: dict, names: dict[str, str]) -> None:
 def render_live_map(state: dict, names: dict[str, str], stream: str | None, pid: str) -> None:
     tile_probs = state.get("tile_probs")
     label = data.card_name(state.get("tile_card"), names)
-    st.markdown(f"**Where it would place {label}**" if tile_probs is not None else "**Placement map**")
+    st.subheader(f"Where it would place {label}" if tile_probs is not None else "Placement map", anchor=False)
     if stream:
+        best = state.get("tile_best")
+        where = f"; most likely tile column {best[0]}, row {best[1]}" if best else ""
+        card = f" for {label}" if state.get("tile_card") else ""
+        map_alt = f"Placement probability map{card}{where}"
         st.markdown(
             f'<img src="{stream}/map?pid={pid}" width="252" height="448" style="border-radius:6px" '
-            'alt="Placement probability map for the card the agent wants to play">',
+            f'alt="{html.escape(map_alt)}">',
             unsafe_allow_html=True,
         )
     elif tile_probs is not None and len(tile_probs) == data.TILES:
@@ -390,6 +449,9 @@ def render_live_map(state: dict, names: dict[str, str], stream: str | None, pid:
             f"Most likely tile: column {col}, row {row} ({state.get('tile_max', 0):.0%}). Top = enemy side; "
             "darker blue = more likely; red dots are enemy troops the agent sees."
         )
+    if tile_probs is not None:
+        st.caption("Five most likely tiles (the same data as the map)")
+        st.dataframe(data.top_tiles(tile_probs).style.format({"Probability": "{:.1%}"}), hide_index=True)
 
 
 def render_live_log(live: list[dict]) -> None:
@@ -403,7 +465,7 @@ def render_live_log(live: list[dict]) -> None:
     a1.metric("Median latency", f"{ldf['total_ms'].median():.0f} ms")
     a2.metric("p95 latency", f"{ldf['total_ms'].quantile(0.95):.0f} ms")
     a3.metric("Actions (window)", f"{len(acts)}")
-    a4.metric("Mode", "dry-run" if bool(ldf.iloc[-1].get("dry_run")) else "LIVE")
+    a4.metric("Mode", "dry-run" if ldf.iloc[-1].get("dry_run") is True else "LIVE")
     chart = (
         alt.Chart(ldf.tail(300))
         .mark_line(strokeWidth=2, color="#1f6fd1")
@@ -416,12 +478,28 @@ def render_live_log(live: list[dict]) -> None:
     )
     st.altair_chart(chart, width="stretch")
     st.caption("Median latency by stage (ms)")
-    st.dataframe(data.stage_latency(ldf).style.format("{:.0f}"), hide_index=True)
+    stages = data.stage_latency(ldf).rename(columns=str.capitalize)
+    st.dataframe(stages.style.format("{:.0f}"), hide_index=True)
     shown = [
         c for c in ("battle_t", "card", "tile", "p_play", "tile_conf", "elixir", "tapped", "total_ms") if c in acts
     ]
     st.caption("Last 15 actions")
-    st.dataframe(acts.tail(15).iloc[::-1][shown], hide_index=True, width="stretch")
+    recent = acts.tail(15).iloc[::-1][shown].rename(columns=data.COLUMN_LABELS)
+    st.dataframe(recent, hide_index=True, width="stretch")
+    with st.expander("Every decision in the window (table and CSV)"):
+        cols = [c for c in ("i", "battle_t", "action", "card", "tile", "skip", "total_ms") if c in ldf]
+        every = ldf[cols].rename(
+            columns={"i": "Decision #", "action": "Action", "skip": "Held back", **data.COLUMN_LABELS}
+        )
+        st.dataframe(every, hide_index=True, width="stretch")
+        st.download_button("Download decisions as CSV", every.to_csv(index=False), "live_decisions.csv", "text/csv")
+
+
+def render_live_sections(paused: bool) -> None:
+    """Live phone view and live play log; main() reruns this every LIVE_REFRESH_S unless paused."""
+    render_live_view(paused)
+    st.divider()
+    render_live_log(read_jsonl_cached(data.LIVE))
 
 
 # --------------------------------------------------------------------------- page
@@ -437,9 +515,16 @@ def main() -> None:
     render_training(training)
     render_heatmap(training)
     st.divider()
-    render_live_view()
-    st.divider()
-    render_live_log(read_jsonl_cached(data.LIVE))
+    paused = st.toggle(
+        "Pause live updates",
+        key="live_paused",
+        help="Stops the once-a-second refresh and the moving phone video, so the page holds still.",
+    )
+    # Refresh every second while the agent is writing a live feed, slowly otherwise (so the page notices
+    # when one starts), and never while paused.
+    active = data.live_feed_active(data.sanitize_live_state(data.read_json(data.LIVE_STATE)))
+    run_every = None if paused else (LIVE_REFRESH_S if active else IDLE_REFRESH_S)
+    st.fragment(run_every=run_every)(render_live_sections)(paused)
 
 
 main()
